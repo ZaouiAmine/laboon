@@ -22,6 +22,8 @@ func (*readOnlyFS) Link(Node, string, Node) (Node, error)         { return nil, 
 func (*readOnlyFS) Remove(Node, string, bool) error               { return syscall.EROFS }
 func (*readOnlyFS) Rename(Node, string, Node, string) error       { return syscall.EROFS }
 
+func (*readOnlyFS) RenameExchange(Node, string, Node, string) error { return syscall.EROFS }
+
 // BindSocket refuses a new name; ReachSocket passes through, so a host socket
 // under a read-only bind (an X server's) stays reachable.
 func (r *readOnlyFS) BindSocket(Node, string, func(string) error) (Node, error) {
