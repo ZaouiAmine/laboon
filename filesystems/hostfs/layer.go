@@ -49,7 +49,7 @@ func (l *Layer) SaveMeta() error {
 	if len(b) == 0 {
 		return nil
 	}
-	return os.WriteFile(filepath.Join(l.dir, core.MetaFileName), b, 0o600)
+	return writeMeta(l.dir, b)
 }
 
 // SaveOverrides writes the metadata sidecar in dir from m (slash paths relative
@@ -61,13 +61,44 @@ func SaveOverrides(dir string, m map[string]*core.Override) error {
 	if len(b) == 0 {
 		return nil
 	}
-	return os.WriteFile(filepath.Join(dir, core.MetaFileName), b, 0o600)
+	return writeMeta(dir, b)
+}
+
+// writeMeta writes dir's sidecar. An image's own entry of the sidecar's name,
+// a symlink say, is replaced, never followed out of dir.
+func writeMeta(dir string, b []byte) error {
+	r, err := os.OpenRoot(dir)
+	if err != nil {
+		return err
+	}
+	defer r.Close()
+	if fi, err := r.Lstat(core.MetaFileName); err == nil && !fi.Mode().IsRegular() {
+		if err := r.RemoveAll(core.MetaFileName); err != nil {
+			return err
+		}
+	}
+	return r.WriteFile(core.MetaFileName, b, 0o600)
+}
+
+// readSidecar is dir's sidecar, or nil when dir holds none or holds something
+// other than a regular file of its name.
+func readSidecar(dir string) []byte {
+	r, err := os.OpenRoot(dir)
+	if err != nil {
+		return nil
+	}
+	defer r.Close()
+	if fi, err := r.Lstat(core.MetaFileName); err != nil || !fi.Mode().IsRegular() {
+		return nil
+	}
+	b, _ := r.ReadFile(core.MetaFileName)
+	return b
 }
 
 // loadMeta reads the sidecar override map if present.
 func (l *Layer) loadMeta() {
-	b, err := os.ReadFile(filepath.Join(l.dir, core.MetaFileName))
-	if err != nil {
+	b := readSidecar(l.dir)
+	if b == nil {
 		return
 	}
 	core.DecodeMeta(b, func(p string, o core.Override) {

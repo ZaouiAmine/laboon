@@ -37,11 +37,6 @@ func NewDiskFS(root string) *DiskFS {
 	return d
 }
 
-func readSidecar(root string) []byte {
-	b, _ := os.ReadFile(filepath.Join(root, core.MetaFileName))
-	return b
-}
-
 // Save writes the metadata sidecar so a kept upper reloads the guest owners,
 // sub-floor modes and special-node kinds its host files cannot carry.
 func (d *DiskFS) Save() error {
@@ -51,7 +46,7 @@ func (d *DiskFS) Save() error {
 	if len(b) == 0 {
 		return nil
 	}
-	return os.WriteFile(filepath.Join(d.root, core.MetaFileName), b, 0o600)
+	return writeMeta(d.root, b)
 }
 
 func (d *DiskFS) hp(p string) string { return filepath.Join(d.root, filepath.FromSlash(clean(p))) }
