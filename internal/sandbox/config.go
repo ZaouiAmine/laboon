@@ -134,6 +134,10 @@ type Config struct {
 	// mapped address space together on Linux and macOS, its stubs' committed
 	// memory on Windows (the job's limit).
 	MaxBytes uint64
+	// MaxTasks caps the run's tasks (0 = unlimited), as a pids cgroup's
+	// pids.max does: its threads and its processes not yet reaped, together.
+	// A clone past it fails with EAGAIN.
+	MaxTasks int
 	// Control, if set, receives a handle to the running guest: its host leader
 	// pid and a way to signal its init process (Control.Pid / Control.Signal),
 	// valid while the run is live.

@@ -136,6 +136,13 @@ func WithMaxMemory(bytes uint64) Option {
 	return func(o *options) { o.cfg.MaxBytes = bytes }
 }
 
+// WithMaxTasks caps the run's tasks (0, the default, is unlimited), as a pids
+// cgroup's pids.max does: its threads and its processes not yet reaped,
+// together. A fork or thread creation past it fails with EAGAIN.
+func WithMaxTasks(n int) Option {
+	return func(o *options) { o.cfg.MaxTasks = n }
+}
+
 // WithNet enables networking: guest sockets are proxied to host sockets.
 // Without it the guest has loopback only, as Linux has with no network.
 func WithNet() Option {

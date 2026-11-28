@@ -128,6 +128,12 @@ func (g *dguest) clone(r cloneReq, cfg Config) int {
 	case f&lxClonePidfd != 0 && f&lxCloneThread != 0:
 		return fail(lxEINVAL)
 	}
+	if cfg.MaxTasks > 0 {
+		if !g.dfs.reserveTask(cfg.MaxTasks) {
+			return fail(lxEAGAIN)
+		}
+		defer g.dfs.unreserveTask()
+	}
 	switch {
 	case f&lxCloneThread != 0:
 		return g.cloneThread(r, cfg)
@@ -276,4 +282,30 @@ func (g *dguest) cloneNamespaces(ps *pstate, gpid int, flags uint64) {
 	}
 	fs.netHold(ps.netns.Load())
 	ps.ns.register(gpid)
+}
+
+// reserveTask holds a place for a new task if the run has fewer than max,
+// counted as a pids cgroup counts them: every live thread, and each process
+// not yet reaped. The place is held until the clone has registered the task
+// or failed (unreserveTask), so concurrent clones cannot pass max together.
+func (fs *dfs) reserveTask(max int) bool {
+	fs.mu.Lock()
+	defer fs.mu.Unlock()
+	n := len(fs.procs) + fs.cloning
+	for tgid := range fs.pt {
+		if fs.procs[tgid] == nil {
+			n++
+		}
+	}
+	if n >= max {
+		return false
+	}
+	fs.cloning++
+	return true
+}
+
+func (fs *dfs) unreserveTask() {
+	fs.mu.Lock()
+	fs.cloning--
+	fs.mu.Unlock()
 }

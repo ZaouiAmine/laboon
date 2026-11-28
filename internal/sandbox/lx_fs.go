@@ -93,6 +93,7 @@ type dfs struct {
 	initNs   *pidns          // the host pid namespace (id 0, identity)
 	nextNsID int             // next pid-namespace id
 	procs    map[int]*dproc  // by guest pid
+	cloning  int             // clones in progress under Config.MaxTasks (reserveTask)
 	pt       map[int]*pstate // processes (thread groups) by tgid, live and zombie
 	tracing  ptraceBackend
 	run      *runInfo // what starting another stub process needs

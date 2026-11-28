@@ -128,6 +128,7 @@ func main() {
 	trace := flag.Bool("trace", false, "log guest syscalls to stderr")
 	rejectRWX := flag.Bool("reject-rwx", false, "refuse writable+executable memory (W^X); JIT engines like V8 need it allowed")
 	maxMem := flag.String("mem", "", "cap guest address space, e.g. 256M, 1G (0 = unlimited)")
+	pids := flag.Int("pids", 0, "cap the guest's threads and unreaped processes together, as docker --pids-limit (0 = unlimited)")
 	net := flag.Bool("net", false, "enable networking (proxy guest sockets to host); without it the guest has loopback only")
 	noNet := flag.Bool("no-net", false, "no network at all, not even loopback (without -net)")
 	runtime := flag.String("runtime", "standalone", "where to run: standalone (in-process, no daemon), laboon (a laboon daemon over ConnectRPC), or docker (a Docker API endpoint)")
@@ -191,6 +192,9 @@ func main() {
 			fail(err)
 		}
 		opts = append(opts, laboon.WithMaxMemory(n))
+	}
+	if *pids > 0 {
+		opts = append(opts, laboon.WithMaxTasks(*pids))
 	}
 	for _, m := range mounts {
 		host, guest, ok := strings.Cut(m, ":")
