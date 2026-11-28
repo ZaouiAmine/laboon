@@ -627,8 +627,8 @@ func (b *builder) copy(in Instruction) (v1.Layer, error) {
 			if destDir {
 				name = path.Join(dst, path.Base(src))
 			}
-			dest := filepath.Join(upper, filepath.FromSlash(abs(b.cfg.WorkingDir, name)))
-			if err := fetchURL(src, dest); err != nil {
+			dest := filepath.FromSlash(strings.TrimPrefix(abs(b.cfg.WorkingDir, name), "/"))
+			if err := fetchURL(src, upper, dest); err != nil {
 				return nil, fmt.Errorf("ADD %s: %w", src, err)
 			}
 			continue
