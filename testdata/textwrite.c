@@ -50,7 +50,11 @@ int main(void) {
 		return 1;
 	}
 	__builtin___clear_cache((char *)(uintptr_t)pad, (char *)(uintptr_t)pad + sizeof(getpid_code));
-	long got = pad();
-	printf("text written, seven()=%d, written getpid %s\n", seven(), got == getpid() ? "ok" : "wrong");
+	// Called through volatile pointers: a compiler that knows what the source
+	// returns (gcc's IPA value ranges, clang's IPSCCP) would not use the result.
+	int (*volatile sevenp)(void) = seven;
+	long (*volatile padp)(void) = pad;
+	long got = padp();
+	printf("text written, seven()=%d, written getpid %s\n", sevenp(), got == getpid() ? "ok" : "wrong");
 	return 0;
 }
