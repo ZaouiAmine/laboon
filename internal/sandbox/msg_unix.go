@@ -292,7 +292,7 @@ func (g *dguest) hostControl(ctl []byte) ([]byte, []int, lxErrno) {
 	for off := 0; off+16 <= len(ctl); {
 		clen := int(le64(ctl[off:]))
 		level, typ := int32(le32(ctl[off+8:])), int32(le32(ctl[off+12:]))
-		if clen < 16 || off+clen > len(ctl) {
+		if clen < 16 || clen > len(ctl)-off {
 			closeAll(fds)
 			return nil, nil, lxEINVAL
 		}
