@@ -39,7 +39,7 @@ func (t *execTarget) drop() {
 func (g *dguest) exePin(t *execTarget) *dfile {
 	if d := t.from; d != nil {
 		t.from = nil
-		if p := d.pinned; p != nil {
+		if p := d.pin(); p != nil {
 			p.refs.Add(1)
 			d.unref()
 			d = p
@@ -261,15 +261,19 @@ func (g *dguest) execDirSuffix(dirfd int64, prog string) lxErrno {
 // unmounts and unlinks the name before execing the fd). own reports whether the
 // loader must close the returned file after dup'ing it.
 func (g *dguest) descExec(d *dfile) (rf *os.File, own bool, e lxErrno) {
-	if d.pinned != nil {
-		return g.descExec(d.pinned)
+	if p := d.pin(); p != nil {
+		return g.descExec(p)
 	}
 	if d.isDir || d.ev != nil || d.ep != nil || d.sk != nil || d.sf != nil || d.tfd != nil || d.pid != 0 {
 		return nil, false, lxEACCES
 	}
 	switch {
 	case d.pathFD != nil: // O_PATH: re-open the pinned inode for reading
-		f, er := reopenReadable(d.pathFD)
+		pin := d.pathFD
+		if up := d.pinUp.Load(); up != nil {
+			pin = up
+		}
+		f, er := reopenReadable(pin)
 		if er != 0 {
 			return nil, false, er
 		}

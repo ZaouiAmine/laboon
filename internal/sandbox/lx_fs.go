@@ -770,6 +770,11 @@ type dfile struct {
 	sf       *sigFile    // set for a signalfd (f is its readiness pipe)
 	full     bool        // /dev/full: writes fail with ENOSPC
 	null     bool        // the run's null device for discarded stdio (windows: the stub serves it)
+
+	roMount  bool                    // opened through a read-only mount: changing the file through this fd fails with EROFS
+	pinLower bool                    // the O_PATH pin is a regular file in a layer below a union's writable top, never written in place
+	pinUp    atomic.Pointer[os.File] // pinLower: the private copy the first write reopen made, which every later reopen opens
+	pinCopy  atomic.Pointer[dfile]   // pinLower without pathFD: the same private copy, of pinned
 }
 
 // dirent is one entry of a merged (upper over lower) directory listing.

@@ -18,8 +18,20 @@ type bindFS struct {
 	root Node
 }
 
-// Bind makes a FileSystem presenting fs's subtree at root.
-func Bind(fs FileSystem, root Node) FileSystem { return &bindFS{fs: fs, root: root} }
+// Bind makes a FileSystem presenting fs's subtree at root. A bind of a
+// read-only filesystem is read-only, as a bind mount keeps its source's
+// MNT_READONLY.
+func Bind(fs FileSystem, root Node) FileSystem {
+	b := &bindFS{fs: fs, root: root}
+	if IsReadOnly(fs) {
+		return readOnlyBind{b}
+	}
+	return b
+}
+
+type readOnlyBind struct{ *bindFS }
+
+func (readOnlyBind) ReadOnlyMount() {}
 
 func (b *bindFS) Root() Node                                 { return b.root }
 func (b *bindFS) Lookup(dir Node, name string) (Node, error) { return b.fs.Lookup(dir, name) }

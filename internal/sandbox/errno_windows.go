@@ -4,6 +4,7 @@ package sandbox
 
 import (
 	"errors"
+	"syscall"
 
 	"golang.org/x/sys/windows"
 )
@@ -43,6 +44,7 @@ var winToLinuxErrno = map[windows.Errno]lxErrno{
 	windows.ERROR_NOT_A_REPARSE_POINT:   lxEINVAL,
 	windows.ERROR_TOO_MANY_LINKS:        lxEMLINK,
 	windows.ERROR_TOO_MANY_OPEN_FILES:   lxEMFILE,
+	windows.Errno(syscall.EROFS):        lxEROFS, // Go's invented value, which read-only backends return
 
 	// Winsock
 	10004: lxEINTR,

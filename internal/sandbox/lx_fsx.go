@@ -725,6 +725,15 @@ func (g *dguest) inPlaceTarget(d *dfile) (attrTarget, lxErrno) {
 	return attrTarget{f: d.f, fi: fi}, 0
 }
 
+// setAttrAt changes node n of fsys, which fails with EROFS on a read-only
+// mount, as Linux refuses any change through one.
+func setAttrAt(fsys core.FileSystem, n core.Node, u core.AttrUpdate) error {
+	if core.IsReadOnly(fsys) {
+		return syscall.EROFS
+	}
+	return n.SetAttr(u)
+}
+
 // inPlaceSetAttr applies u to an open file's own object without re-resolving a
 // path. A backend file goes through its vfs handle d.hf, which owns the host
 // change and the shared override store (and, for the overlay, copy-up); a
@@ -732,6 +741,9 @@ func (g *dguest) inPlaceTarget(d *dfile) (attrTarget, lxErrno) {
 // host temp and the override store are changed directly, as d.hf would. t is a
 // prior stat of the owned file, unused for a backend file.
 func (g *dguest) inPlaceSetAttr(d *dfile, t attrTarget, u core.AttrUpdate) lxErrno {
+	if d.roMount {
+		return lxEROFS
+	}
 	if d.hf != nil {
 		if err := d.hf.SetAttr(u); err != nil {
 			return osErrno(err)
@@ -799,7 +811,7 @@ func (g *dguest) fchmodat(dirfd int64, pathAddr uint64, mode uint32, flags int64
 			return sErr(lxEOPNOTSUPP)
 		}
 		m := mode & 0o7777
-		if err := loc.Node.SetAttr(core.AttrUpdate{Mode: &m}); err != nil {
+		if err := setAttrAt(loc.FS, loc.Node, core.AttrUpdate{Mode: &m}); err != nil {
 			return sErr(osErrno(err))
 		}
 		g.notify(gp, inAttrib, 0)
@@ -851,7 +863,7 @@ func (g *dguest) fchmod(fd int64, mode uint32) int64 {
 			return sErr(osErrno(err))
 		}
 		m := mode & 0o7777
-		if err := loc.Node.SetAttr(core.AttrUpdate{Mode: &m}); err != nil {
+		if err := setAttrAt(loc.FS, loc.Node, core.AttrUpdate{Mode: &m}); err != nil {
 			return sErr(osErrno(err))
 		}
 		g.notify(d.name(), inAttrib, 0)
@@ -922,7 +934,7 @@ func (g *dguest) fchownat(dirfd int64, pathAddr uint64, uid, gid uint32, flags i
 		if !isSym {
 			u.Mode = &perm
 		}
-		if err := loc.Node.SetAttr(u); err != nil {
+		if err := setAttrAt(loc.FS, loc.Node, u); err != nil {
 			return sErr(osErrno(err))
 		}
 		g.notify(gp, inAttrib, 0)
@@ -1020,7 +1032,7 @@ func (g *dguest) utimensat(dirfd int64, pathAddr, timesAddr uint64, flags int64)
 			m := TsNano(ts[1])
 			u.Mtime = &m
 		}
-		if err := loc.Node.SetAttr(u); err != nil {
+		if err := setAttrAt(loc.FS, loc.Node, u); err != nil {
 			return sErr(osErrno(err))
 		}
 		g.notify(gp, inAttrib, 0)
@@ -1069,6 +1081,9 @@ func (g *dguest) truncate(pathAddr uint64, length int64) int64 {
 	loc, err := g.vns().Resolve(gp, true)
 	if err != nil {
 		return sErr(osErrno(err))
+	}
+	if core.IsReadOnly(loc.FS) {
+		return sErr(lxEROFS)
 	}
 	f, err := loc.Node.Open(os.O_WRONLY)
 	if err != nil {

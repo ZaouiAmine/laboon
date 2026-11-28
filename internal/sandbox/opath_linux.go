@@ -1,10 +1,12 @@
 package sandbox
 
 import (
+	"io"
 	"os"
 	"strconv"
 
 	"github.com/samyfodil/laboon/core"
+	"github.com/samyfodil/laboon/filesystems/hostfs"
 	"golang.org/x/sys/unix"
 )
 
@@ -67,6 +69,41 @@ func reopenMode(p *os.File, hf int) (*os.File, lxErrno) {
 		return nil, lxEACCES
 	}
 	return f, 0
+}
+
+// copyUpPin gives the O_PATH fd d, pinning a file a union holds below its
+// writable top, a private copy for a write reopen to open, as overlayfs copies
+// a file up before writing it: the layer's own file is never written. The copy
+// is made once; every later reopen opens it.
+func (g *dguest) copyUpPin(d *dfile) (*os.File, lxErrno) {
+	src, e := reopenReadable(d.pathFD)
+	if e != 0 {
+		return nil, e
+	}
+	defer src.Close()
+	fi, err := src.Stat()
+	if err != nil {
+		return nil, osErrno(err)
+	}
+	tmp, err := hostfs.AnonFile(g.dfs.tmpDir, "lc-copyup-")
+	if err != nil {
+		return nil, osErrno(err)
+	}
+	defer tmp.Close()
+	if _, err := io.Copy(tmp, src); err != nil {
+		return nil, osErrno(err)
+	}
+	if err := tmp.Chmod(fi.Mode().Perm() | 0o600); err != nil {
+		return nil, osErrno(err)
+	}
+	up := pinExeFD(tmp)
+	if up == nil {
+		return nil, lxEIO
+	}
+	if !d.pinUp.CompareAndSwap(nil, up) {
+		up.Close()
+	}
+	return d.pinUp.Load(), 0
 }
 
 // pinExeFD pins the inode f refers to as a fresh confined O_PATH handle, so

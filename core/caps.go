@@ -69,6 +69,14 @@ type Layered interface {
 	Layer(n Node) (FileSystem, Node)
 }
 
+// InPlacer is a Node that can tell whether its content may be written where it
+// lies. A union's node held in a layer below its writable top answers false: a
+// write goes to a copy (copy-up), never to that layer's file.
+type InPlacer interface{ InPlace() bool }
+
+// WritableInPlace reports whether n's content may be written where it lies.
+func WritableInPlace(n Node) bool { p, ok := n.(InPlacer); return !ok || p.InPlace() }
+
 // MagicLinker is a symlink Node whose target names an object rather than a
 // path under the reader's root, as procfs's fd, cwd and exe links do. When
 // isPath, the target is a path in the namespace and resolves there whatever

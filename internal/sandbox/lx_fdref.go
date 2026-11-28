@@ -28,11 +28,17 @@ func (d *dfile) unref() {
 	if d.mapf != nil {
 		d.mapf.Close() // darwin: the unlinked temp file a non-host file's mmap was materialized into
 	}
+	if up := d.pinUp.Load(); up != nil {
+		up.Close()
+	}
 	if d.pathFD != nil {
 		d.pathFD.Close()
 	}
 	if d.pinned != nil {
 		d.pinned.unref()
+	}
+	if c := d.pinCopy.Load(); c != nil {
+		c.unref()
 	}
 	if d.ev != nil {
 		d.ev.w.Close()

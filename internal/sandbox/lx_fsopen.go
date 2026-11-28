@@ -3,6 +3,7 @@
 package sandbox
 
 import (
+	"io"
 	"os"
 	"path"
 	"strings"
@@ -10,6 +11,7 @@ import (
 
 	"github.com/samyfodil/laboon/core"
 	"github.com/samyfodil/laboon/filesystems/hostfs"
+	"github.com/samyfodil/laboon/filesystems/memfs"
 	"github.com/samyfodil/laboon/internal/namespace"
 )
 
@@ -324,9 +326,11 @@ func (g *dguest) openPath(dirfd int64, p string, how openHow) (fd int64) {
 			// and can be re-opened for exec (fexecve) or stat, as Linux O_PATH
 			// does. A pseudo/synthetic node has no host file and stays path-based.
 			if loc, err := g.vns().Resolve(gp, false); err == nil {
+				d.roMount = core.IsReadOnly(loc.FS)
 				if d.pathFD = pinPathFD(loc.Node); d.pathFD == nil {
 					d.pinned = g.pinOpen(gp, loc.Node)
 				}
+				d.pinLower = (d.pathFD != nil || d.pinned != nil) && loc.Node.Kind() == core.Reg && !core.WritableInPlace(loc.Node)
 			}
 		}
 		return g.installD(d, flags)
@@ -354,7 +358,7 @@ func (g *dguest) openPath(dirfd int64, p string, how openHow) (fd int64) {
 		if da, de := loc.Node.Stat(); de == nil {
 			vinfo = core.FileInfo(path.Base(gp), da, loc.Node.ID())
 		}
-		d := &dfile{f: f, gp: gp, isDir: true, stub: -1, mem: mem, vinfo: vinfo}
+		d := &dfile{f: f, gp: gp, isDir: true, stub: -1, mem: mem, vinfo: vinfo, roMount: core.IsReadOnly(loc.FS)}
 		// Pin the directory's identity so getdents enumerates the directory that
 		// was opened, not whichever one later occupies this path: if the path is
 		// rmdir'd and remade, or another directory is renamed onto it, a fresh
@@ -391,7 +395,7 @@ func (g *dguest) openPath(dirfd int64, p string, how openHow) (fd int64) {
 		if err != nil {
 			return sErr(osErrno(err))
 		}
-		return g.install(loc.Node, nf, gp, flags)
+		return g.install(loc.FS, loc.Node, nf, gp, flags)
 	}
 	if wr || flags&lxOTrunc != 0 {
 		// A writable open copies the file up and opens the top copy, in the
@@ -407,7 +411,7 @@ func (g *dguest) openPath(dirfd int64, p string, how openHow) (fd int64) {
 		if flags&lxOTrunc != 0 {
 			g.fileModified(nf)
 		}
-		fd := g.install(loc.Node, nf, gp, flags)
+		fd := g.install(loc.FS, loc.Node, nf, gp, flags)
 		if fd >= 0 && flags&lxOTrunc != 0 {
 			g.notify(gp, inModify, 0)
 		}
@@ -424,7 +428,7 @@ func (g *dguest) openPath(dirfd int64, p string, how openHow) (fd int64) {
 	if err != nil {
 		return sErr(osErrno(err))
 	}
-	return g.install(loc.Node, nf, gp, flags)
+	return g.install(loc.FS, loc.Node, nf, gp, flags)
 }
 
 // openVirtualDev opens a mknod'd char device by mapping its device number to
@@ -497,7 +501,7 @@ func (g *dguest) createFile(gp string, flags, mode int64) int64 {
 	if err != nil {
 		return sErr(osErrno(err))
 	}
-	fd := g.install(c, nf, gp, flags)
+	fd := g.install(ploc.FS, c, nf, gp, flags)
 	if fd >= 0 {
 		g.notify(gp, inCreate, 0)
 	}
@@ -533,14 +537,14 @@ func (g *dguest) openTmpfile(dir string, flags, mode int64) int64 {
 // descriptor only for what needs the host object (mmap, poll, the stub). A host
 // special (a device or socket node) keeps the File as its vfs handle (fstat)
 // and streams through an owned duplicate of its descriptor, as a pipe does.
-func (g *dguest) install(node core.Node, nf core.File, gp string, flags int64) int64 {
+func (g *dguest) install(fsys core.FileSystem, node core.Node, nf core.File, gp string, flags int64) int64 {
 	_, host := hostFdOf(nf)
 	info, err := nf.Stat()
 	if err != nil {
 		nf.Close()
 		return sErr(osErrno(err))
 	}
-	d := &dfile{gp: gp, isDir: info.IsDir(), stub: -1}
+	d := &dfile{gp: gp, isDir: info.IsDir(), stub: -1, roMount: core.IsReadOnly(fsys)}
 	switch {
 	case info.Mode().IsRegular() || !host:
 		d.vf, d.vn, d.fs = nf, node, g.dfs
@@ -577,6 +581,64 @@ func (g *dguest) pinOpen(gp string, node core.Node) *dfile {
 	d.fx.oflags, d.fx.hasFlags = lxORdonly|lxOLargefile, true
 	d.refs.Store(1)
 	return d
+}
+
+// pin is the regular file an O_PATH description without a host handle holds:
+// the private copy once a write reopen made one, else the file itself.
+func (d *dfile) pin() *dfile {
+	if c := d.pinCopy.Load(); c != nil {
+		return c
+	}
+	return d.pinned
+}
+
+// copyUpPinned is copyUpPin where the host has no O_PATH: the private copy of
+// the pinned lower-layer file a write reopen opens, made once. The copy lives
+// in supervisor memory, so a write reopen of a lower file this way is bounded
+// by memory rather than disk; a host temp file would lift that.
+func (g *dguest) copyUpPinned(d *dfile) (*dfile, lxErrno) {
+	if c := d.pinCopy.Load(); c != nil {
+		return c, 0
+	}
+	src := d.pinned
+	a, err := src.vn.Stat()
+	if err != nil {
+		return nil, osErrno(err)
+	}
+	mfs := memfs.NewMemFS()
+	n, err := mfs.Create(mfs.Root(), "copy", core.CreateSpec{Kind: core.Reg, Mode: a.Mode&0o7777 | 0o600, Uid: a.Uid, Gid: a.Gid})
+	if err != nil {
+		return nil, osErrno(err)
+	}
+	f, err := n.Open(os.O_RDWR)
+	if err != nil {
+		return nil, osErrno(err)
+	}
+	b := make([]byte, 1<<20)
+	for off := int64(0); ; {
+		k, err := src.vf.ReadAt(b, off)
+		if k > 0 {
+			if _, werr := f.WriteAt(b[:k], off); werr != nil {
+				f.Close()
+				return nil, osErrno(werr)
+			}
+			off += int64(k)
+		}
+		if err == io.EOF || k == 0 && err == nil {
+			break
+		}
+		if err != nil {
+			f.Close()
+			return nil, osErrno(err)
+		}
+	}
+	c := &dfile{gp: src.gp, stub: -1, vf: f, vn: n, fs: g.dfs}
+	c.fx.oflags, c.fx.hasFlags = lxORdwr|lxOLargefile, true
+	c.refs.Store(1)
+	if !d.pinCopy.CompareAndSwap(nil, c) {
+		c.unref()
+	}
+	return d.pinCopy.Load(), 0
 }
 
 func (g *dguest) installD(d *dfile, flags int64) int64 {

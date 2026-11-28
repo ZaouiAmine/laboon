@@ -21,8 +21,17 @@ func HardenFS(fs FileSystem, opts ...HardenOption) FileSystem {
 	for _, o := range opts {
 		o(h)
 	}
+	if IsReadOnly(fs) {
+		return readOnlyHarden{h}
+	}
 	return h
 }
+
+// readOnlyHarden is a HardenFS over a read-only filesystem, which stays marked
+// read-only.
+type readOnlyHarden struct{ *hardenFS }
+
+func (readOnlyHarden) ReadOnlyMount() {}
 
 // A HardenOption turns off one capability of a HardenFS.
 type HardenOption func(*hardenFS)

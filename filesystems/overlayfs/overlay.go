@@ -694,6 +694,11 @@ func (n *overlayNode) Open(flags int) (File, error) {
 	return n.nodes[n.owner].Open(flags)
 }
 
+// InPlace reports whether n lies in the top layer, itself writable there.
+func (n *overlayNode) InPlace() bool {
+	return n.owner == len(n.fs.layers)-1 && WritableInPlace(n.nodes[n.owner])
+}
+
 // CloneNode returns an independent copy, so a resolver cache hit never shares a
 // node that copy-up may rewrite in place.
 func (n *overlayNode) CloneNode() Node {

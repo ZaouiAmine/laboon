@@ -594,17 +594,39 @@ func (g *dguest) reopen(d *dfile, flags int64) (*dfile, lxErrno) {
 		return nil, lxENXIO
 	}
 	if d.pinned != nil {
-		return g.reopen(d.pinned, flags)
+		if acc != lxORdonly && d.roMount {
+			return nil, lxEROFS
+		}
+		p := d.pin()
+		if acc != lxORdonly && d.pinLower {
+			var e lxErrno
+			if p, e = g.copyUpPinned(d); e != 0 {
+				return nil, e
+			}
+		}
+		return g.reopen(p, flags)
 	}
 	if d.pathFD != nil {
 		// A pinned O_PATH handle (an O_PATH fd or /proc/<pid>/exe): re-open the
 		// object it holds, with the requested access mode, surviving its name
 		// being removed (a runtime reopens its unlinked exec fifo O_WRONLY here).
+		if acc != lxORdonly && d.roMount {
+			return nil, lxEROFS
+		}
+		pin := d.pathFD
+		if up := d.pinUp.Load(); up != nil {
+			pin = up
+		} else if acc != lxORdonly && d.pinLower {
+			var e lxErrno
+			if pin, e = g.copyUpPin(d); e != 0 {
+				return nil, e
+			}
+		}
 		hf := goOpenFlags(flags)
 		if flags&lxONonblock != 0 {
 			hf |= hostfs.HostONonblock
 		}
-		rf, e := reopenMode(d.pathFD, hf)
+		rf, e := reopenMode(pin, hf)
 		if e != 0 {
 			return nil, e
 		}
