@@ -3,6 +3,7 @@
 package sandbox
 
 import (
+	"context"
 	"crypto/rand"
 	"fmt"
 	"io"
@@ -33,10 +34,13 @@ const hostNull = "NUL"
 // there is: each copier stops (a write end someone still holds would keep it
 // from seeing end of file) and drains its pipe. The stdin feed stops and
 // closes its pipe; one blocked on the caller's reader ends as that Read
-// returns.
-func stdioFiles(cfg *Config) ([3]*os.File, func(), error) {
+// returns. Once ctx is done wait stops waiting for the Writers: what they
+// have not taken is dropped, and a Write in progress is left to return on
+// its own.
+func stdioFiles(cfg *Config) ([3]*os.File, func(ctx context.Context), error) {
 	var files [3]*os.File
 	var wg sync.WaitGroup
+	var drop atomic.Bool
 	var mine []*os.File
 	var outs []*outPipe
 	var feed *stdinFeed
@@ -54,7 +58,7 @@ func stdioFiles(cfg *Config) ([3]*os.File, func(), error) {
 			f, err := os.OpenFile(hostNull, os.O_RDWR, 0)
 			if err != nil {
 				closeAll()
-				return files, func() {}, err
+				return files, func(context.Context) {}, err
 			}
 			files[i] = f
 			mine = append(mine, f)
@@ -64,7 +68,7 @@ func stdioFiles(cfg *Config) ([3]*os.File, func(), error) {
 			r, w, err := hostPipe(copyPipeCap)
 			if err != nil {
 				closeAll()
-				return files, func() {}, err
+				return files, func(context.Context) {}, err
 			}
 			files[i] = r
 			mine = append(mine, r)
@@ -81,7 +85,7 @@ func stdioFiles(cfg *Config) ([3]*os.File, func(), error) {
 		op, w, err := newOutPipe(copyPipeCap)
 		if err != nil {
 			closeAll()
-			return files, func() {}, err
+			return files, func(context.Context) {}, err
 		}
 		files[i] = w
 		mine = append(mine, w)
@@ -89,11 +93,11 @@ func stdioFiles(cfg *Config) ([3]*os.File, func(), error) {
 		wg.Add(1)
 		go func(dst io.Writer) {
 			defer wg.Done()
-			op.copyTo(dst)
+			op.copyTo(dst, &drop)
 		}(v.(io.Writer))
 	}
 	cfg.Stdin, cfg.Stdout, cfg.Stderr = files[0], files[1], files[2]
-	return files, func() {
+	return files, func(ctx context.Context) {
 		closeAll()
 		if feed != nil {
 			feed.stop()
@@ -101,7 +105,13 @@ func stdioFiles(cfg *Config) ([3]*os.File, func(), error) {
 		for _, op := range outs {
 			windows.SetEvent(op.final)
 		}
-		wg.Wait()
+		copied := make(chan struct{})
+		go func() { wg.Wait(); close(copied) }()
+		select {
+		case <-copied:
+		case <-ctx.Done():
+			drop.Store(true)
+		}
 	}, nil
 }
 
@@ -154,8 +164,9 @@ func (op *outPipe) close() {
 }
 
 // copyTo copies the pipe to dst until every write end is closed, or until
-// final is set: then what the pipe holds is copied and it stops.
-func (op *outPipe) copyTo(dst io.Writer) {
+// final is set: then what the pipe holds is copied and it stops. Once drop
+// is set it writes no more.
+func (op *outPipe) copyTo(dst io.Writer, drop *atomic.Bool) {
 	defer op.close()
 	buf := make([]byte, 64<<10)
 	final := false
@@ -169,7 +180,7 @@ func (op *outPipe) copyTo(dst io.Writer) {
 				// Nothing left: the pipe was empty.
 				windows.CancelIoEx(op.r, &ov)
 				windows.GetOverlappedResult(op.r, &ov, &n, true)
-				if n > 0 {
+				if n > 0 && !drop.Load() {
 					dst.Write(buf[:n])
 				}
 				return
@@ -181,7 +192,7 @@ func (op *outPipe) copyTo(dst io.Writer) {
 			}
 			err = windows.GetOverlappedResult(op.r, &ov, &n, true)
 		}
-		if n > 0 {
+		if n > 0 && !drop.Load() {
 			dst.Write(buf[:n])
 		}
 		if err != nil && err != windows.ERROR_OPERATION_ABORTED && err != windows.ERROR_MORE_DATA {

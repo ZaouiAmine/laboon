@@ -129,7 +129,7 @@ func Run(ctx context.Context, prog string, cfg Config) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	defer std.finish()
+	defer std.finish(ctx)
 	fs.feed = std.feed
 	cfg.Stdin, cfg.Stdout, cfg.Stderr = std.files[0], std.files[1], std.files[2]
 

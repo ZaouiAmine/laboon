@@ -3,10 +3,12 @@
 package sandbox
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"os"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -23,7 +25,8 @@ type stdio struct {
 	own   []*os.File // ours to close once the guest is gone
 	pumps []pump     // the output copiers
 	wg    sync.WaitGroup
-	feed  *stdinFeed // the copier of a stdin reader that is not a file
+	feed  *stdinFeed  // the copier of a stdin reader that is not a file
+	done  atomic.Bool // finish has begun: a copier's error is the end of the run's output
 
 	term   Terminal // set for WithTerminal: the guest runs on a pty bridged to it
 	master *os.File
@@ -69,7 +72,7 @@ func newStdio(cfg Config) (*stdio, error) {
 		if discarded(w) {
 			f, err := os.OpenFile(os.DevNull, os.O_WRONLY, 0)
 			if err != nil {
-				s.finish()
+				s.finish(context.Background())
 				return nil, err
 			}
 			s.files[fd] = f
@@ -83,7 +86,7 @@ func newStdio(cfg Config) (*stdio, error) {
 		}
 		pr, pw, err := os.Pipe()
 		if err != nil {
-			s.finish()
+			s.finish(context.Background())
 			return nil, err
 		}
 		s.files[fd] = pw
@@ -92,7 +95,11 @@ func newStdio(cfg Config) (*stdio, error) {
 		s.wg.Add(1)
 		go func() {
 			defer s.wg.Done()
-			io.Copy(w, pr)
+			// A Writer that fails reads no more: the guest's writes get EPIPE,
+			// as from a pipe whose reader is gone.
+			if _, err := io.Copy(w, pr); err != nil && !s.done.Load() {
+				pr.Close()
+			}
 		}()
 	}
 	return s, nil
@@ -102,8 +109,10 @@ func newStdio(cfg Config) (*stdio, error) {
 // runs once the guest is gone, every stub and every serve loop with it, so no
 // one writes to the pipes any more and what they hold is all the output
 // there is: the copiers are stopped (a write end someone still holds would
-// keep them from seeing end of file) and the pipes drained.
-func (s *stdio) finish() {
+// keep them from seeing end of file) and the pipes drained. Once ctx is
+// done it stops waiting for the Writers: what they have not taken is
+// dropped, and a Write in progress is left to return on its own.
+func (s *stdio) finish(ctx context.Context) {
 	if s.term != nil {
 		s.master.Close() // the guest-output copier sees EOF; the input copier's write fails
 		s.term.Close()   // unblocks the input copier if it waits on Read, and tells the far side
@@ -119,26 +128,37 @@ func (s *stdio) finish() {
 	for _, f := range s.own {
 		f.Close()
 	}
+	s.done.Store(true)
 	for _, p := range s.pumps {
 		p.r.SetReadDeadline(time.Now())
 	}
-	s.wg.Wait()
-	buf := make([]byte, 32<<10)
-	for _, p := range s.pumps {
-		p.r.SetReadDeadline(time.Time{})
-		if rc, err := p.r.SyscallConn(); err == nil {
-			for {
-				n := 0
-				rc.Read(func(fd uintptr) bool {
-					n, _ = unix.Read(int(fd), buf)
-					return true
-				})
-				if n <= 0 {
-					break
+	copied := make(chan struct{})
+	go func() {
+		defer close(copied)
+		s.wg.Wait()
+		buf := make([]byte, 32<<10)
+		for _, p := range s.pumps {
+			p.r.SetReadDeadline(time.Time{})
+			if rc, err := p.r.SyscallConn(); err == nil {
+				for {
+					n := 0
+					rc.Read(func(fd uintptr) bool {
+						n, _ = unix.Read(int(fd), buf)
+						return true
+					})
+					if n <= 0 || ctx.Err() != nil {
+						break
+					}
+					p.w.Write(buf[:n])
 				}
-				p.w.Write(buf[:n])
 			}
 		}
+	}()
+	select {
+	case <-copied:
+	case <-ctx.Done():
+	}
+	for _, p := range s.pumps {
 		p.r.Close()
 	}
 }

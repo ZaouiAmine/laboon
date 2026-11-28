@@ -111,7 +111,7 @@ func Run(ctx context.Context, prog string, cfg Config) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	defer wait()
+	defer wait(ctx)
 	defer func() {
 		flushPipeEnds(stdio[:]) // before wait: a copier still drains what they write
 		if fs.net != nil {

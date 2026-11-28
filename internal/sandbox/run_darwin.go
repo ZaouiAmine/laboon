@@ -426,7 +426,7 @@ func Run(ctx context.Context, path string, cfg Config) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	defer std.finish()
+	defer std.finish(ctx)
 	fs.feed = std.feed
 	stdin, stdout, stderr := std.files[0], std.files[1], std.files[2]
 	cfg.Stdin, cfg.Stdout, cfg.Stderr = stdin, stdout, stderr
