@@ -163,6 +163,12 @@ func hostAccMode(f *os.File) (acc int64, appendMode bool, err error) {
 }
 
 // setHostAppend turns f's host append mode on or off.
+// hostAppend reports whether the host open file behind hfd is O_APPEND.
+func hostAppend(hfd int) bool {
+	fl, err := unix.FcntlInt(uintptr(hfd), unix.F_GETFL, 0)
+	return err == nil && fl&unix.O_APPEND != 0
+}
+
 func setHostAppend(hfd int, on bool) {
 	if hfd < 0 {
 		return

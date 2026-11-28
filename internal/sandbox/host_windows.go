@@ -48,6 +48,8 @@ func hostAccMode(f *os.File) (acc int64, appendMode bool, err error) {
 
 func setHostAppend(int, bool) {}
 
+func hostAppend(int) bool { return false }
+
 // setHostPipeSize has nothing to size: a Windows pipe is a supervisor
 // transport, which F_SETPIPE_SZ resizes through its pipeIO.
 func setHostPipeSize(int, int) lxErrno { return 0 }

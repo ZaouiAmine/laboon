@@ -118,6 +118,16 @@ func (d *dfile) readAt(buf []byte, off int64) (int, error) {
 	return n, err
 }
 
+// appends reports whether d is an O_APPEND description: its own flags, or the
+// host's for one laboon did not open (a stdio file the run was handed).
+func (d *dfile) appends() bool {
+	if d.fx.hasFlags {
+		return d.fx.oflags&lxOAppend != 0
+	}
+	fd, ok := d.hostFd()
+	return ok && hostAppend(fd)
+}
+
 // writeAt writes at off without moving the file offset. An O_APPEND
 // description appends regardless, as Linux's pwrite does.
 func (d *dfile) writeAt(buf []byte, off int64) (int, error) {
@@ -133,7 +143,7 @@ func (d *dfile) writeAt(buf []byte, off int64) (int, error) {
 		}
 		return d.vfWriteAt(buf, off)
 	}
-	if d.fx.oflags&lxOAppend != 0 {
+	if d.appends() {
 		return d.f.Write(buf)
 	}
 	return d.f.WriteAt(buf, off)
@@ -414,7 +424,7 @@ func (g *dguest) sendfile(outFd, inFd int64, offAddr uint64, count int64) int64 
 	}
 	// The source is a regular file (host or in-memory); the destination any
 	// writable, non-append fd.
-	if !in.isRegular() || (out.f == nil && out.vf == nil) || out.fx.oflags&lxOAppend != 0 || out.served() {
+	if !in.isRegular() || (out.f == nil && out.vf == nil) || out.appends() || out.served() {
 		return sErr(lxEINVAL)
 	}
 	if count < 0 {
@@ -483,7 +493,7 @@ func (g *dguest) copyFileRange(inFd int64, offInAddr uint64, outFd int64, offOut
 	if in.isDir || out.isDir {
 		return sErr(lxEISDIR)
 	}
-	if !out.writable() || out.fx.oflags&lxOAppend != 0 || in.fx.hasFlags && in.fx.oflags&lxOAccmod == lxOWronly {
+	if !out.writable() || out.appends() || in.fx.hasFlags && in.fx.oflags&lxOAccmod == lxOWronly {
 		return sErr(lxEBADF)
 	}
 	if !in.isRegular() || !out.isRegular() {
