@@ -544,6 +544,10 @@ func (ns *Namespace) walk(p string, followLast bool, hops int, st *walkState, fl
 	best, bestFS := ns.MountOf("/")
 	ns.enter(st, best, ns.srcOf(best))
 	cur := ns.atFrom("/", best, bestFS)
+	// trail is every location the walk has been at, so ".." returns to one it
+	// passed instead of walking down to it again.
+	var trailBuf [16]Loc
+	trail := append(trailBuf[:0], cur)
 	// Split raw, not cleaned: path.Clean collapses "a/link/.." to "a" lexically,
 	// which skips following link. POSIX resolves ".." against the symlink target,
 	// so the walk must see each "." / ".." / "" component (handled below) rather
@@ -577,12 +581,17 @@ func (ns *Namespace) walk(p string, followLast bool, hops int, st *walkState, fl
 			abs := "/" + clean(par)
 			best, bestFS := ns.MountOf(abs)
 			ns.enter(st, best, ns.srcOf(best))
+			tried = false
+			if l, ok := passed(trail, par); ok {
+				cur = l // its walk here stamped the directories it looked in
+				continue
+			}
 			for d, top := par, strings.TrimSuffix(best, "/"); len(d) > len(top); {
 				d = parent(d)
 				st.lookIn(d) // atFrom walks down to par from the mount's root
 			}
 			cur = ns.atFrom(abs, best, bestFS)
-			tried = false
+			trail = append(trail, cur)
 			continue
 		}
 		childPath := fastJoin(cur.Path, name)
@@ -593,6 +602,7 @@ func (ns *Namespace) walk(p string, followLast bool, hops int, st *walkState, fl
 		if mfs, ok := ns.mounts[childPath]; ok {
 			ns.enter(st, childPath, ns.srcs[childPath])
 			cur = Loc{FS: mfs, Node: mfs.Root(), Path: childPath}
+			trail = append(trail, cur)
 			tried = false
 			continue
 		}
@@ -692,11 +702,23 @@ func (ns *Namespace) walk(p string, followLast bool, hops int, st *walkState, fl
 				return Loc{}, err
 			}
 			cur, tried = next, false
+			trail = append(trail, cur)
 			continue
 		}
 		cur = Loc{FS: cur.FS, Node: child, Path: childPath}
+		trail = append(trail, cur)
 	}
 	return cur, nil
+}
+
+// passed is the location at path p the walk has already been at.
+func passed(trail []Loc, p string) (Loc, bool) {
+	for i := len(trail) - 1; i >= 0; i-- {
+		if trail[i].Path == p {
+			return trail[i], true
+		}
+	}
+	return Loc{}, false
 }
 
 // lookupRest asks cur's filesystem, when it is a PathLooker, to look up in one

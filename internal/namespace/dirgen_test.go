@@ -155,3 +155,16 @@ func TestStepwiseStampsOnce(t *testing.T) {
 		t.Fatal("the walk was not cached")
 	}
 }
+
+// TestDotDotFromTrail checks ".." returns to a directory the walk passed
+// rather than looking its way down to it again.
+func TestDotDotFromTrail(t *testing.T) {
+	_, c, ns := cacheTree(t, map[string]string{"a/b/c/f": "f", "a/d": "d"})
+	c.lookups.Store(0)
+	if loc := mustLoc(t, ns, "/a/b/c/../../d", true); loc.Path != "/a/d" {
+		t.Fatalf("resolved to %q, want /a/d", loc.Path)
+	}
+	if n := c.lookups.Load(); n != 4 {
+		t.Fatalf("%d lookups, want one per name", n)
+	}
+}
