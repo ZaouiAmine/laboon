@@ -392,7 +392,7 @@ func stubParkCost() uint64 {
 // (exit, clone, execve, default signal actions) here, the rest from the
 // shared table.
 func serveGuest(dg *dguest) (code int, err error) {
-	defer dg.dfs.contain(&err)
+	defer dg.dfs.contain(&err, dg.cfg.Trace)
 	ch := dg.ch
 	dg.attachStdio()
 	defer dg.detachStdio()

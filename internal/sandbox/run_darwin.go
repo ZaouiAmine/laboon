@@ -580,7 +580,7 @@ func serve(ch *channel, fs *dfs, mp *memProc, cfg Config) (int, error) {
 // child's caller (serveChild) has already completed the fork handshake, so the
 // loop's first wait receives that process's first syscall either way.
 func serveLoop(g *dguest, cfg Config) (code int, err error) {
-	defer g.dfs.contain(&err)
+	defer g.dfs.contain(&err, cfg.Trace)
 	ch := g.ch
 	g.attachStdio()
 	defer g.detachStdio()
