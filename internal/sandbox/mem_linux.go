@@ -24,6 +24,7 @@ import (
 type memProc struct {
 	mu   sync.Mutex
 	pid  atomic.Int64 // a live thread of the stub process (its leader's, until an exec from another thread)
+	tgid atomic.Int64 // the stub process, a pid the kernel confirmed (claimForked)
 	refs int
 
 	// The stub process's host-op thread (hop_linux.go): hopPend is its entry,
@@ -72,8 +73,22 @@ type memProc struct {
 func newMemProc(pid int) *memProc {
 	m := &memProc{refs: 1, clearTid: map[int]uint64{}, ownStack: map[int]run{}, names: map[uint64]fileName{},
 		shm: map[uint64]*shmAttach{}, semadj: map[int]map[uint16]int{}}
-	m.pid.Store(int64(pid))
+	m.setStub(pid)
 	return m
+}
+
+// setStub makes m the memory of stub process pid.
+func (m *memProc) setStub(pid int) {
+	m.pid.Store(int64(pid))
+	m.tgid.Store(int64(pid))
+}
+
+// stubThread reports whether host thread tid, which a slot page names, is a
+// thread of m's stub process: the page is the guest's to write, the thread
+// group the kernel's.
+func (m *memProc) stubThread(tid int) bool {
+	tgid := int(m.tgid.Load())
+	return tgid > 0 && tid > 0 && unix.Tgkill(tgid, tid, 0) == nil
 }
 
 func (m *memProc) share() *memProc {

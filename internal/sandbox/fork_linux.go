@@ -165,8 +165,10 @@ func (g *dguest) forkProc(r cloneReq, cfg Config) int {
 	// Linux's is a copy of the forking thread: it takes on that one's mask,
 	// here for the parent to see once fork returns, and in serveChild before
 	// the child runs, which may come first.
-	child.forkTid = int(ret)
-	setAffinity(child.forkTid, child.forkMask)
+	if fs.runChild(uint64(ret)) { // the hop's reply is on a page the guest can write
+		child.forkTid = int(ret)
+		setAffinity(child.forkTid, child.forkMask)
+	}
 	fs.mu.Lock()
 	child.ps.mask = child.forkMask
 	fs.mu.Unlock()
@@ -198,10 +200,19 @@ func serveChild(child *dguest) {
 		fs.sigThreadExit(child.pid)
 		return
 	}
-	ospid := int(ch.page.args[0])
+	ospid, ok := fs.claimForked(ch.page.args[0], child.mp.hopPend)
+	if !ok {
+		// The guest rewrote the announcement. The child ends as if killed, and
+		// its stub, whose host pid is not known, through its hop; its slot and
+		// hop stay taken, since that stub may still be leaving them.
+		child.mp.hopPend.exitGroup()
+		ch.end()
+		fs.setKillSig(child.tgid, int(unix.SIGKILL))
+		fs.endProcess(child, 0, errExited)
+		return
+	}
 	defer fs.freeStubSlot(child.slot, ospid)
-	child.mp.pid.Store(int64(ospid))
-	fs.adoptHop(ospid, child.mp.hopPend)
+	child.mp.setStub(ospid)
 	child.mp.hopP.Store(child.mp.hopPend) // the child started it before announcing
 	fs.mu.Lock()
 	child.ps.ospid, child.ps.checkedIn = ospid, true
@@ -545,13 +556,16 @@ func (g *dguest) vforkExec() error {
 	if ch.page.kind != msgForked {
 		return errExited
 	}
-	ospid := int(ch.page.args[0])
+	ospid, ok := fs.claimForked(ch.page.args[0], h)
+	if !ok {
+		h.exitGroup()
+		return errExited
+	}
 	old := g.mp
 	m := old.forkCopy(fs)
 	m.stackChunks = chunks
-	m.pid.Store(int64(ospid))
+	m.setStub(ospid)
 	m.hopPend = h
-	fs.adoptHop(ospid, h)
 	m.hopP.Store(h) // the child started it before announcing
 	g.memUsed.Add(m.used)
 	fs.mu.Lock()
@@ -648,4 +662,38 @@ func (fs *dfs) watchStub(ospid int) {
 		fs.stubGone(ospid)
 		close(gone)
 	}()
+}
+
+// runChild reports whether the kernel says pid is one of the run's stub
+// processes: a child of the supervisor (a stub forks with CLONE_PARENT) in the
+// run's process group, which a guest cannot leave. A pid read from memory the
+// guest can write names nothing until it passes.
+func (fs *dfs) runChild(pid uint64) bool {
+	const pidMaxLimit = 1 << 22 // PID_MAX_LIMIT
+	if pid == 0 || pid > pidMaxLimit {
+		return false
+	}
+	var info unix.Siginfo
+	if unix.Waitid(unix.P_PID, int(pid), &info, unix.WEXITED|unix.WSTOPPED|unix.WCONTINUED|unix.WNOHANG|unix.WNOWAIT, nil) != nil {
+		return false
+	}
+	pg, err := unix.Getpgid(int(pid))
+	return err == nil && pg == fs.run.pgid
+}
+
+// claimForked takes the host pid a forked stub announced on its slot, as the
+// stub process that runs hop h, if it is a run child (runChild) that is not a
+// stub the run already has.
+func (fs *dfs) claimForked(announced uint64, h *hop) (int, bool) {
+	if !fs.runChild(announced) {
+		return 0, false
+	}
+	pid := int(announced)
+	fs.mu.Lock()
+	defer fs.mu.Unlock()
+	if _, held := fs.hops.byPid[pid]; held {
+		return 0, false
+	}
+	fs.hops.byPid[pid] = h
+	return pid, true
 }

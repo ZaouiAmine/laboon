@@ -101,7 +101,9 @@ func execve(dg *dguest, dirfd int64, pathAddr, argvAddr, envpAddr uint64, flags 
 	if dg.isThread {
 		// The leader's host thread ends with the other threads, and the
 		// stub's memory is reached through a live one.
-		dg.mp.pid.Store(int64(le32(dg.mem[dg.slot*slotSize+stubHostTid:])))
+		if tid := int(le32(dg.mem[dg.slot*slotSize+stubHostTid:])); dg.mp.stubThread(tid) {
+			dg.mp.pid.Store(int64(tid))
+		}
 	}
 	oldTid := dg.ptraceExecTid()
 	// As Linux's de_thread, the other threads are gone before the old image

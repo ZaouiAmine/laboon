@@ -39,7 +39,7 @@ func (g *dguest) hostTid(pid int) (int, bool) {
 		}
 		t = p.g
 	}
-	if tid := int(le32(g.mem[t.slot*slotSize+stubHostTid:])); tid != 0 {
+	if tid := int(le32(g.mem[t.slot*slotSize+stubHostTid:])); t.mp.stubThread(tid) {
 		return tid, true
 	}
 	return t.forkTid, t.forkTid != 0
