@@ -261,10 +261,10 @@ func Run(ctx context.Context, path string, cfg Config) (int, error) {
 		return 0, err
 	}
 	defer os.Remove(chanFile.Name() + ".paths")
-	if err := chanFile.Truncate(chanLen); err != nil {
+	if err := chanFile.Truncate(shmLen); err != nil {
 		return 0, err
 	}
-	mem, err := unix.Mmap(int(chanFile.Fd()), 0, chanLen, unix.PROT_READ|unix.PROT_WRITE, unix.MAP_SHARED)
+	mem, err := unix.Mmap(int(chanFile.Fd()), 0, shmLen, unix.PROT_READ|unix.PROT_WRITE, unix.MAP_SHARED)
 	if err != nil {
 		return 0, err
 	}
@@ -606,6 +606,7 @@ func serveLoop(g *dguest, cfg Config) (code int, err error) {
 
 	for {
 		if ch.page.kind == msgTraceLocal {
+			g.args = argSet{}
 			// A syscall the stub already served in-guest. Run the entry and
 			// exit stops so a tracer observes it; ptraceSyscallExit leaves the
 			// (possibly edited) result in ch.page.ret, which the stub reads back.
@@ -621,6 +622,7 @@ func serveLoop(g *dguest, cfg Config) (code int, err error) {
 			continue
 		}
 		if ch.page.kind == msgSeccomp {
+			g.args = argSet{}
 			g.seccompCheck()
 			if err := ch.wait(); err != nil {
 				return 0, err
@@ -636,6 +638,7 @@ func serveLoop(g *dguest, cfg Config) (code int, err error) {
 		// ptrace syscall-entry stop: a traced thread blocks here until the
 		// tracer resumes it, which may edit its registers.
 		if !g.ptraceEnter(nr, a) {
+			g.args = argSet{}
 			ch.page.ret = errno(lxEINTR)
 			ch.reply(repResult)
 			if err := ch.wait(); err != nil {
@@ -650,6 +653,7 @@ func serveLoop(g *dguest, cfg Config) (code int, err error) {
 			g.outW = ^uint64(0) // a tracer's edit: the stub measured other arguments
 		}
 		nr, a = ch.page.nr, ch.page.args
+		g.loadArgs()
 		// An x86-64 guest posts x86-64 numbers; translate to the shared table's
 		// asm-generic keys (identity for an arm64 guest). The stub sentinels are
 		// large private values that pass through unchanged, so they still match
@@ -718,6 +722,7 @@ func serveLoop(g *dguest, cfg Config) (code int, err error) {
 				} else {
 					ch.page.ret = uint64(g.writeFile(int64(a[0]), a[1], int64(a[2])))
 				}
+				ch.page.ret = uint64(g.outResult(int64(ch.page.ret)))
 				ch.reply(repResult)
 			}
 
@@ -736,6 +741,7 @@ func serveLoop(g *dguest, cfg Config) (code int, err error) {
 				} else {
 					ch.page.ret = uint64(g.read(int64(a[0]), a[1], int64(a[2])))
 				}
+				ch.page.ret = uint64(g.outResult(int64(ch.page.ret)))
 				ch.reply(repResult)
 			}
 
@@ -754,6 +760,7 @@ func serveLoop(g *dguest, cfg Config) (code int, err error) {
 				} else {
 					ch.page.ret = uint64(g.writev(int64(a[0]), a[1], int64(a[2])))
 				}
+				ch.page.ret = uint64(g.outResult(int64(ch.page.ret)))
 				ch.reply(repResult)
 			}
 
@@ -772,6 +779,7 @@ func serveLoop(g *dguest, cfg Config) (code int, err error) {
 				} else {
 					ch.page.ret = uint64(g.readv(int64(a[0]), a[1], int64(a[2])))
 				}
+				ch.page.ret = uint64(g.outResult(int64(ch.page.ret)))
 				ch.reply(repResult)
 			}
 
@@ -854,6 +862,7 @@ func serveLoop(g *dguest, cfg Config) (code int, err error) {
 				} else {
 					ch.page.ret = uint64(g.fromGeneric(nr, a, h(g, ga)))
 				}
+				ch.page.ret = uint64(g.outResult(int64(ch.page.ret)))
 				g.ptraceSyscallExit(int64(ch.page.ret))
 				ch.reply(repResult)
 				break

@@ -187,6 +187,7 @@ func (g *dguest) scratch() []byte {
 // readMem copies n bytes of guest memory at addr by having the stub peek them
 // into the slot window, a window at a time.
 func (g *dguest) readMem(addr uint64, n int) ([]byte, error) {
+	g.flushOuts() // the window may hold results not yet copied out
 	out := make([]byte, n)
 	for off := 0; off < n; {
 		chunk := min(n-off, winSize)
@@ -209,6 +210,7 @@ func (g *dguest) forceWriteMem(addr uint64, data []byte) error {
 func (g *dguest) writeMem(addr uint64, data []byte) error { return g.pokeMem(repPoke, addr, data) }
 
 func (g *dguest) pokeMem(kind, addr uint64, data []byte) error {
+	g.flushOuts()
 	for off := 0; off < len(data); {
 		chunk := min(len(data)-off, winSize)
 		copy(g.window()[:chunk], data[off:off+chunk])
@@ -227,7 +229,10 @@ const strPage = 0x1000
 // ioBuf returns a buffer for up to n bytes on their way to or from guest
 // memory: the slot window itself, so putBuf and getBuf move the data with one
 // stub copy and none here.
-func (g *dguest) ioBuf(n int) []byte { return g.window()[:min(n, winSize)] }
+func (g *dguest) ioBuf(n int) []byte {
+	g.flushOuts()
+	return g.window()[:min(n, winSize)]
+}
 
 // putBuf copies b into guest memory at addr: with one stub copy when b is
 // ioBuf's, through the window otherwise.
@@ -236,6 +241,7 @@ func (g *dguest) putBuf(addr uint64, b []byte) error {
 		return nil
 	}
 	if g.atWindow(b) {
+		g.flushOuts()
 		return g.ch.copyOp(repPoke, addr, uint64(len(b)))
 	}
 	return g.writeMem(addr, b)
@@ -247,6 +253,7 @@ func (g *dguest) getBuf(addr uint64, b []byte) error {
 	if len(b) == 0 {
 		return nil
 	}
+	g.flushOuts()
 	if g.atWindow(b) {
 		return g.ch.copyOp(repPeek, addr, uint64(len(b)))
 	}

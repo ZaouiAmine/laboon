@@ -477,6 +477,7 @@ func (fs *dfs) allocSlot() int {
 	if i >= 0 {
 		// No stub runs on it yet: clear a stDead its last user left.
 		atomic.StoreUint32(&(*chanPage)(unsafe.Pointer(&fs.mem[i*slotSize])).state, 0)
+		clearArgs(fs.mem, i)
 	}
 	return i
 }

@@ -30,6 +30,7 @@ const proc = @import("proc.zig");
 const sbcache = @import("sbcache.zig");
 const builtin = @import("builtin");
 const sig = @import("sig.zig");
+const argarea = @import("args.zig");
 const tstate = @import("tstate.zig");
 const life = @import("life.zig");
 
@@ -326,7 +327,9 @@ fn dropBootstrap() void {
 // chan_darwin.go.
 const WIN_OFF: usize = chan.SLOT_SIZE * chan.MAX_SLOTS + sig.AREA_LEN;
 const WIN_SIZE: usize = 256 * 1024;
-const CHAN_LEN: usize = WIN_OFF + WIN_SIZE * chan.MAX_SLOTS;
+// The slots' argument areas (args.zig) follow the windows.
+const ARG_OFF: usize = WIN_OFF + WIN_SIZE * chan.MAX_SLOTS;
+const CHAN_LEN: usize = ARG_OFF + argarea.AREA_SIZE * chan.MAX_SLOTS;
 comptime {
     for (CHAN_AT) |at| {
         if (at < mem.GUEST_TOP or at + CHAN_LEN > mem.TOP_LO) @compileError("the channel overlaps the guest's windows");
@@ -378,6 +381,10 @@ fn scratch(ch: *chan.Chan) [*]u8 {
 // window returns the slot's peek/poke window.
 fn window(ch: *chan.Chan) [*]u8 {
     return g_base + WIN_OFF + slotIndex(ch) * WIN_SIZE;
+}
+
+fn argArea(ch: *chan.Chan) [*]u8 {
+    return g_base + ARG_OFF + slotIndex(ch) * argarea.AREA_SIZE;
 }
 
 // ---- Trap path: handler + trampoline ------------------------------------------
@@ -725,6 +732,7 @@ fn serveSyscall(frame: [*]u64) u64 {
     ch.args[4] = frame[4];
     ch.args[5] = frame[5];
     ch.ret = mem.outPrefix(gen, frame);
+    argarea.prefetch(argArea(ch), ch.stdio & STDIO_TRACED != 0, frame[8], frame[0..6].*);
     const r = serveReplies(ch, frame);
     if (!tstate.arm64 and @as(i64, @bitCast(r)) >= 0 and cutsFile(frame)) mem.refence();
     // A tracer may have edited the registers during a stop; apply them before
@@ -754,12 +762,14 @@ fn serveReplies(ch: *chan.Chan, frame: [*]u64) u64 {
     while (true) {
         chan.exchange(ch);
         if (serveRequest(ch)) continue;
+        if (ch.kind == chan.REP_RESULT) return argarea.apply(argArea(ch), window(ch), ch.ret);
+        argarea.drop(argArea(ch));
         switch (ch.kind) {
             chan.REP_FORK => return lcFork(ch, frame),
             chan.REP_CLONE => return lcClone(ch, frame),
             chan.REP_EXEC => return lcExec(ch), // enters the new program; returns only on E2BIG
             chan.REP_THREAD_END => threadExit(0),
-            else => return ch.ret, // REP_RESULT
+            else => return ch.ret,
         }
     }
 }
@@ -785,6 +795,10 @@ pub fn serveRequest(ch: *chan.Chan) bool {
         },
         chan.REP_POKE => {
             ch.ret = @intFromBool(!sig.copyGuest(ch.args[0], @intFromPtr(window(ch)), ch.args[1]));
+            ch.kind = chan.MSG_HOSTRET;
+        },
+        chan.REP_OUTS => {
+            ch.ret = @intFromBool(!argarea.flush(argArea(ch), window(ch)));
             ch.kind = chan.MSG_HOSTRET;
         },
         chan.REP_FORCEPOKE => {

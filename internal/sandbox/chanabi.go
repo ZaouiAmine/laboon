@@ -87,6 +87,10 @@ const (
 	// macOS only: repPoke into pages the guest may not write too, as
 	// ptrace's writes (FOLL_FORCE).
 	repForcePoke = 24
+	// macOS only: copy the results left in the slot's window to guest memory
+	// now, as the call's return would (args.go flushOuts); ret 1 when one
+	// faults. Reply msgHostRet.
+	repOuts = 25
 	// Windows only: a stub started ahead on a spare slot moves to the slot
 	// at offset args[0], whose events it finds in that slot's stdio and
 	// pinfo fields, and reports msgReady there (stubpool_windows.go).

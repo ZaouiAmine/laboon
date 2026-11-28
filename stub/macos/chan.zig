@@ -45,6 +45,9 @@ pub const REP_FORKCHILD: u64 = 21;
 pub const REP_SMAPS: u64 = 22;
 // REP_POKE into pages the guest may not write too, as ptrace's writes.
 pub const REP_FORCEPOKE: u64 = 24;
+// Copy the results the supervisor left in the slot window to guest memory
+// now (args.flush); ret 1 when one faults. Reply MSG_HOSTRET.
+pub const REP_OUTS: u64 = 25;
 
 // Per-slot scratch buffer after the header, for the small ops that pass data.
 pub const SCRATCH_OFF: usize = 128;
