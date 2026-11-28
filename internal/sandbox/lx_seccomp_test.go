@@ -111,6 +111,9 @@ func TestBpfValidate(t *testing.T) {
 		insn(0x20, 0, 0, 0),           // LD nr
 		insn(0x02, 0, 0, 15),          // ST M[15] (max slot)
 		insn(0x2c, 0, 0, 0),           // MUL|X
+		insn(0x34, 0, 0, 3),           // DIV|K
+		insn(0x3c, 0, 0, 0),           // DIV|X
+		insn(0x64, 0, 0, 31),          // LSH|K (max count)
 		insn(0x05, 0, 0, 1),           // JA +1
 		insn(0x06, 0, 0, secRetAllow), // (jump target)
 		insn(0x06, 0, 0, secRetAllow),
@@ -121,6 +124,10 @@ func TestBpfValidate(t *testing.T) {
 	bad := map[string][]byte{
 		"unknown opcode":      insn(0xff, 0, 0, 0),
 		"MOD not permitted":   insn(0x94, 0, 0, 0),
+		"DIV|K by zero":       concat(insn(0x34, 0, 0, 0), insn(0x06, 0, 0, 0)),
+		"LSH|K by 32":         concat(insn(0x64, 0, 0, 32), insn(0x06, 0, 0, 0)),
+		"RSH|K by 32":         concat(insn(0x74, 0, 0, 32), insn(0x06, 0, 0, 0)),
+		"LDX|W|ABS":           concat(insn(0x21, 0, 0, 0), insn(0x06, 0, 0, 0)),
 		"ABS load oob":        insn(0x20, 0, 0, seccompDataLen),
 		"ABS load misaligned": insn(0x20, 0, 0, 2),
 		"scratch slot oob":    insn(0x02, 0, 0, 16),
@@ -133,6 +140,20 @@ func TestBpfValidate(t *testing.T) {
 		if bpfValidate(p) {
 			t.Errorf("%s: accepted, want rejected", name)
 		}
+	}
+}
+
+// A filter runs as the kernel's does: division by an X of 0 makes it return
+// 0 (kill the thread), and a shift by X counts modulo 32.
+func TestBpfRunAsKernel(t *testing.T) {
+	d := &seccompData{nr: 39}
+	div := concat(insn(0x20, 0, 0, 0), insn(0x01, 0, 0, 0), insn(0x3c, 0, 0, 0), insn(0x06, 0, 0, secRetAllow))
+	if got := bpfRun(div, d); got != secRetKillThread {
+		t.Errorf("div by X=0: got %#x, want 0", got)
+	}
+	shl := concat(insn(0x20, 0, 0, 0), insn(0x01, 0, 0, 33), insn(0x6c, 0, 0, 0), insn(0x16, 0, 0, 0))
+	if got := bpfRun(shl, d); got != 39<<1 {
+		t.Errorf("lsh by X=33: got %#x, want %#x", got, 39<<1)
 	}
 }
 

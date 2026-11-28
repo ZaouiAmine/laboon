@@ -99,12 +99,6 @@ func bpfRun(prog []byte, d *seccompData) uint32 {
 			a = k
 		case 0x01: // BPF_LDX|BPF_IMM
 			x = k
-		case 0x21: // BPF_LDX|BPF_W|BPF_ABS
-			v, ok := d.word(k)
-			if !ok {
-				return secRetKillProcess
-			}
-			x = v
 		case 0x04: // BPF_ALU|BPF_ADD|BPF_K
 			a += k
 		case 0x14: // BPF_ALU|BPF_SUB|BPF_K
@@ -163,26 +157,24 @@ func bpfRun(prog []byte, d *seccompData) uint32 {
 			a *= k
 		case 0x2c: // BPF_ALU|BPF_MUL|BPF_X
 			a *= x
-		case 0x34: // BPF_ALU|BPF_DIV|BPF_K
-			if k == 0 { // Linux (eBPF): divide by zero yields 0 and continues
-				a = 0
-			} else {
-				a /= k
+		case 0x34: // BPF_ALU|BPF_DIV|BPF_K (k is never 0: bpfValidate)
+			if k == 0 {
+				return 0
 			}
+			a /= k
 		case 0x3c: // BPF_ALU|BPF_DIV|BPF_X
-			if x == 0 {
-				a = 0
-			} else {
-				a /= x
+			if x == 0 { // as the kernel's cBPF conversion: the filter returns 0
+				return 0
 			}
+			a /= x
 		case 0x4c: // BPF_ALU|BPF_OR|BPF_X
 			a |= x
 		case 0x5c: // BPF_ALU|BPF_AND|BPF_X
 			a &= x
-		case 0x6c: // BPF_ALU|BPF_LSH|BPF_X
-			a <<= x
+		case 0x6c: // BPF_ALU|BPF_LSH|BPF_X (the kernel masks the count)
+			a <<= x & 31
 		case 0x7c: // BPF_ALU|BPF_RSH|BPF_X
-			a >>= x
+			a >>= x & 31
 		case 0x84: // BPF_ALU|BPF_NEG
 			a = -a
 		case 0xa4: // BPF_ALU|BPF_XOR|BPF_K
@@ -204,9 +196,9 @@ func bpfRun(prog []byte, d *seccompData) uint32 {
 var bpfAllowed = map[uint16]bool{
 	0x00: true, 0x01: true, 0x80: true, 0x81: true, // LD/LDX IMM, LD/LDX LEN
 	0x04: true, 0x0c: true, 0x14: true, 0x1c: true, // ALU ADD/SUB (K,X)
-	0x24: true, 0x2c: true, // ALU MUL (K,X)
+	0x24: true, 0x2c: true, 0x3c: true, // ALU MUL (K,X), DIV X
 	0x44: true, 0x4c: true, 0x54: true, 0x5c: true, // ALU OR/AND (K,X)
-	0x64: true, 0x6c: true, 0x74: true, 0x7c: true, // ALU LSH/RSH (K,X)
+	0x6c: true, 0x7c: true, // ALU LSH/RSH X
 	0x84: true, 0xa4: true, 0xac: true, // ALU NEG, XOR (K,X)
 	0x06: true, 0x16: true, // RET K, A
 	0x07: true, 0x87: true, // MISC TAX, TXA
@@ -217,7 +209,7 @@ var bpfAllowed = map[uint16]bool{
 // jump targets are in range. The kernel rejects anything else at install with
 // EINVAL (seccomp_check_filter + bpf_check_classic), so laboon must too --
 // otherwise an unmodelled instruction would silently leave the guest's own
-// sandbox off. Division by zero is a runtime value, not a validation error.
+// sandbox off. A division by X, which may be 0, is decided when it runs.
 func bpfValidate(prog []byte) bool {
 	if len(prog) == 0 || len(prog)%8 != 0 {
 		return false
@@ -229,8 +221,16 @@ func bpfValidate(prog []byte) bool {
 		jt, jf := uint64(prog[o+2]), uint64(prog[o+3])
 		k := le32(prog[o+4:])
 		switch code {
-		case 0x20, 0x21: // LD/LDX W ABS: aligned, within seccomp_data
+		case 0x20: // LD W ABS: aligned, within seccomp_data
 			if k >= seccompDataLen || k&3 != 0 {
+				return false
+			}
+		case 0x34: // DIV K: not by zero (bpf_check_classic)
+			if k == 0 {
+				return false
+			}
+		case 0x64, 0x74: // LSH/RSH K: fewer than 32 bits
+			if k >= 32 {
 				return false
 			}
 		case 0x60, 0x61, 0x02, 0x03: // LD/LDX MEM, ST, STX: scratch slot in range
