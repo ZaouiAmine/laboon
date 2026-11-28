@@ -12,7 +12,8 @@
 // PATH=/usr/local/bin:/usr/bin:/bin and HOME=/, no network, no memory cap,
 // and writable+executable memory allowed (WithRejectRWX refuses it).
 //
-// The sandbox and oci packages are the lower layer this one is built on.
+// The internal sandbox package and the oci package are the lower layer this
+// one is built on.
 package laboon
 
 import (

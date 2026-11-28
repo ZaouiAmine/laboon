@@ -167,8 +167,8 @@ func WithMount(guest string, fs FileSystem) Option {
 	}
 }
 
-// Terminal and WinSize are re-exported so a caller using WithTerminal need not
-// import the sandbox package.
+// Terminal and WinSize are re-exported so a caller using WithTerminal can name
+// them; the sandbox package is internal.
 type (
 	Terminal = sandbox.Terminal
 	WinSize  = sandbox.WinSize
@@ -183,8 +183,8 @@ func WithTerminal(t sandbox.Terminal) Option {
 	return func(o *options) { o.cfg.Terminal = t }
 }
 
-// Device and DeviceKind are re-exported from the sandbox package so a caller
-// using WithDevice need not import it.
+// Device and DeviceKind are re-exported from the internal sandbox package so a
+// caller using WithDevice can name them.
 type (
 	Device     = sandbox.Device
 	DeviceKind = sandbox.DeviceKind

@@ -88,8 +88,8 @@ ZIG=/tmp/zig-linux-x86_64-0.13.0/zig sh stub/build.sh
 Validation:
 
 ```
-go test ./sandbox -run Ptrace -race
-go test ./sandbox -race
+go test ./internal/sandbox -run Ptrace -race
+go test ./internal/sandbox -race
 ```
 
 The raw C tests require static gcc, not gdb. They cover breakpoint insertion

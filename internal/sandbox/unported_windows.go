@@ -4,10 +4,10 @@ package sandbox
 
 import "sync"
 
-// Subsystems the Windows backend has not ported yet: SysV shared memory,
-// signal waits (M3). Each
-// stands in with the shape the shared code expects and fails its syscalls
-// with ENOSYS or the errno Linux gives an unsupported object.
+// Pieces of the unix backends the Windows backend does without: a descriptor
+// handed to the stub (stubFd), the direct host read of a stdio descriptor, and
+// a thread's signal wake pipe. Each stands in with the shape the shared code
+// expects and fails with ENOSYS or EIO, or does nothing.
 
 type runInfo struct{}
 
