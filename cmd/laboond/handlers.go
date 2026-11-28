@@ -40,6 +40,10 @@ type createBody struct {
 	Tty          bool
 	AttachStdout bool
 	AttachStderr bool
+	HostConfig   struct {
+		Memory      int64
+		NetworkMode string
+	}
 }
 
 func (d *daemon) containerCreate(w http.ResponseWriter, r *http.Request) {
@@ -61,6 +65,10 @@ func (d *daemon) containerCreate(w http.ResponseWriter, r *http.Request) {
 	c.name = name
 	c.image, c.cmd, c.entry = b.Image, b.Cmd, b.Entrypoint
 	c.env, c.workdir, c.user, c.tty = b.Env, b.WorkingDir, b.User, b.Tty
+	c.noNet = b.HostConfig.NetworkMode == "none"
+	if b.HostConfig.Memory > 0 {
+		c.maxMem = uint64(b.HostConfig.Memory)
+	}
 	d.mu.Lock()
 	for _, o := range d.conts {
 		if name != "" && o.name == name {
