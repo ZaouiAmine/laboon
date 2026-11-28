@@ -301,6 +301,13 @@ func (g *dguest) socket(family, typ, proto int) int64 {
 		d.sk.nsRef.set(g.dfs, d.sk.netns)
 		return g.installSock(d, flags)
 	}
+	if base == lxSockRaw && family != lxAFUnix {
+		// A raw socket writes its own IP header, whose destination the egress
+		// policy never sees, and reads every packet of its protocol the host
+		// gets: refused as Linux refuses it without CAP_NET_RAW, whatever the
+		// supervisor holds.
+		return sErr(lxEPERM)
+	}
 	hbase := base
 	if family == lxAFUnix && base == lxSockSeqpacket && !hostSeqpacket {
 		hbase = unix.SOCK_STREAM // until it connects (seqConnect)

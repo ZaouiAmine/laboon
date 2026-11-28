@@ -6,7 +6,7 @@
 // Usage: loopnet.elf loopback | local [port [dns]] | none
 // (local is loopback without the outside address, for a host with a network
 // whose loopback is the run's own; with a port, a host service listening on
-// 127.0.0.1 there must be out of reach)
+// 127.0.0.1 there must be out of reach, and no raw socket can be made)
 #include <arpa/inet.h>
 #include <errno.h>
 #include <netinet/in.h>
@@ -227,6 +227,10 @@ int main(int argc, char **argv) {
 			int r = connect(c, (struct sockaddr *)&host, sizeof host);
 			CHECK(r == -1 && errno == ECONNREFUSED, "connect to the host's 127.0.0.1:%s: %d %s", argv[2], r, strerror(errno));
 			close(c);
+			// A raw socket would pick its own destination past the egress policy.
+			int raw4 = socket(AF_INET, SOCK_RAW, IPPROTO_RAW), raw6 = socket(AF_INET6, SOCK_RAW, IPPROTO_ICMPV6);
+			CHECK(raw4 == -1 && errno == EPERM, "socket(AF_INET, SOCK_RAW) with networking: %d", raw4);
+			CHECK(raw6 == -1 && errno == EPERM, "socket(AF_INET6, SOCK_RAW) with networking: %d", raw6);
 		}
 		if (argc > 3 && strcmp(argv[3], "dns") == 0)
 			dnspair();
