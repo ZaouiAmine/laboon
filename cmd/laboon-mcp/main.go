@@ -11,7 +11,11 @@
 // With -http it instead serves the streamable-HTTP transport, so one long-lived
 // process can back many clients ("server mode"):
 //
-//	laboon-mcp -http :8080        # endpoint http://host:8080/
+//	laboon-mcp -http :8080          # endpoint http://127.0.0.1:8080/
+//	laboon-mcp -http 0.0.0.0:8080   # every interface: anyone who can reach it runs code
+//
+// The HTTP transport has no authentication, so an address with no host
+// listens on loopback only.
 //
 // Guest networking is off unless both -allow-net is given here and the caller
 // asks for it, so a command cannot reach the network by default.
@@ -22,6 +26,7 @@ import (
 	"flag"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -38,12 +43,13 @@ import (
 var version = "dev"
 
 func main() {
-	httpAddr := flag.String("http", "", "serve MCP over streamable HTTP at this address (e.g. :8080) instead of stdio")
+	httpAddr := flag.String("http", "", "serve MCP over streamable HTTP at this address instead of stdio; :8080 is loopback only, 0.0.0.0:8080 every interface (no authentication)")
 	allowNet := flag.Bool("allow-net", false, "let the run tool enable guest networking when a caller asks for it")
 	platform := flag.String("platform", "", "default image platform, linux/amd64 or linux/arm64 (default: host architecture)")
 	maxOutput := flag.Int("max-output", 1<<20, "cap each of a run's captured stdout and stderr to this many bytes")
 	defaultTimeout := flag.Int("default-timeout", 120, "per-run timeout in seconds when a caller does not set one (0 = none)")
 	flag.Parse()
+	*httpAddr = listenAddr(*httpAddr)
 
 	srv := mcp.NewServer(&mcp.Implementation{Name: "laboon", Version: version}, nil)
 	cfg := &toolConfig{allowNet: *allowNet, platform: *platform, maxOutput: *maxOutput, defaultTimeout: *defaultTimeout}
@@ -74,6 +80,15 @@ func main() {
 	if err := srv.Run(ctx, &mcp.StdioTransport{}); err != nil {
 		log.Fatal(err)
 	}
+}
+
+// listenAddr binds an address with no host to loopback: the transport has no
+// authentication, so serving every interface has to be asked for by name.
+func listenAddr(addr string) string {
+	if host, port, err := net.SplitHostPort(addr); err == nil && host == "" {
+		return net.JoinHostPort("127.0.0.1", port)
+	}
+	return addr
 }
 
 type toolConfig struct {
