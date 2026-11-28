@@ -4,6 +4,8 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/samyfodil/laboon/core"
 )
 
 // TestApplyToHardlink checks ApplyTo recreates a layer's hardlink as a hardlink
@@ -74,6 +76,46 @@ func TestApplyToReplacesSymlink(t *testing.T) {
 			fi, err := os.Lstat(filepath.Join(root, "esc"))
 			if b, _ := os.ReadFile(filepath.Join(root, "esc", "sub", "x")); err != nil || !fi.IsDir() || string(b) != "PLANTED" {
 				t.Errorf("root/esc is not the layer's directory: %v %v %q", fi, err, b)
+			}
+		})
+	}
+}
+
+// A directory whose sidecar name is a symlink, as an image can leave it, keeps
+// the sidecar write inside: the symlink is replaced, its target untouched.
+func TestSidecarSymlinkNotFollowed(t *testing.T) {
+	m := map[string]*core.Override{"f": {HasOwner: true, Uid: 1000, Gid: 1000}}
+	for name, save := range map[string]func(dir string) error{
+		"SaveOverrides": func(dir string) error { return SaveOverrides(dir, m) },
+		"Layer.SaveMeta": func(dir string) error {
+			l, err := LayerFromDir(dir)
+			if err != nil {
+				return err
+			}
+			l.SetOwner("f", 1000, 1000)
+			return l.SaveMeta()
+		},
+		"DiskFS.Save": func(dir string) error {
+			d := NewDiskFS(dir)
+			d.over["f"] = m["f"]
+			return d.Save()
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			top := t.TempDir()
+			victim := filepath.Join(top, "victim")
+			os.WriteFile(victim, []byte("ORIGINAL"), 0o644)
+			dir := filepath.Join(top, "root")
+			os.Mkdir(dir, 0o755)
+			os.Symlink(victim, filepath.Join(dir, core.MetaFileName))
+			if err := save(dir); err != nil {
+				t.Fatal(err)
+			}
+			if b, _ := os.ReadFile(victim); string(b) != "ORIGINAL" {
+				t.Errorf("the sidecar was written through its symlink, outside the dir: %q", b)
+			}
+			if fi, err := os.Lstat(filepath.Join(dir, core.MetaFileName)); err != nil || !fi.Mode().IsRegular() {
+				t.Errorf("sidecar is not a regular file: %v %v", fi, err)
 			}
 		})
 	}
