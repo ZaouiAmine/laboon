@@ -167,6 +167,7 @@ func (d *daemon) containerDelete(w http.ResponseWriter, r *http.Request) {
 	d.mu.Lock()
 	delete(d.conts, c.id)
 	d.mu.Unlock()
+	c.kill()
 	w.WriteHeader(http.StatusNoContent)
 }
 
