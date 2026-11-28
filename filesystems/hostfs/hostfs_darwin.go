@@ -34,10 +34,14 @@ const (
 const HostONonblock = unix.O_NONBLOCK
 
 // DarwinFS is the darwin HostFS.
-type DarwinFS struct{ rootAbs, workAbs string }
+type DarwinFS struct {
+	rootAbs, workAbs string
+	mu               sync.Mutex
+	root             atomic.Pointer[rootDir]
+}
 
 func NewHostFS(rootAbs, upperAbs, workAbs string) HostFS {
-	return newCachedFS(&DarwinFS{rootAbs, workAbs}, rootAbs, upperAbs)
+	return newCachedFS(&DarwinFS{rootAbs: rootAbs, workAbs: workAbs}, rootAbs, upperAbs)
 }
 
 // NewRawHostFS is an uncached host backend confined to root (see the linux note).
@@ -54,44 +58,127 @@ func (fs *DarwinFS) atAny() int {
 	return atNofollowAny
 }
 
-func (fs *DarwinFS) hOpen(p string, flag int, perm os.FileMode) (*os.File, error) {
-	// O_APPEND goes on the descriptor, not through os.OpenFile, whose append mode
-	// refuses WriteAt for good, even after F_SETFL clears the flag.
-	f, err := os.OpenFile(p, flag&^os.O_APPEND|fs.oAny(), perm)
-	if err != nil || flag&os.O_APPEND == 0 {
-		return f, err
-	}
-	rc, err := f.SyscallConn()
-	if err == nil {
-		cerr := rc.Control(func(fd uintptr) {
-			var fl int
-			if fl, err = unix.FcntlInt(fd, unix.F_GETFL, 0); err == nil {
-				_, err = unix.FcntlInt(fd, unix.F_SETFL, fl|unix.O_APPEND)
+// at is where the kernel starts p's lookup: the root's descriptor and p's
+// path below it when p is in the root, else the working directory and p.
+func (fs *DarwinFS) at(p string) (int, string) {
+	if rel, ok := relUnder(fs.rootAbs, p); ok {
+		if fd, ok := fs.rootFd(); ok {
+			if rel == "" {
+				rel = "."
 			}
-		})
-		if err == nil {
-			err = cerr
+			return fd, rel
 		}
 	}
-	if err != nil {
-		f.Close()
-		return nil, &os.PathError{Op: "open", Path: p, Err: err}
-	}
-	return f, nil
+	return unix.AT_FDCWD, p
 }
 
-// hLstat is os.Lstat that refuses a symlink in any component but the last.
+func (fs *DarwinFS) hOpen(p string, flag int, perm os.FileMode) (*os.File, error) {
+	mode := uint32(perm.Perm())
+	if perm&os.ModeSetuid != 0 {
+		mode |= unix.S_ISUID
+	}
+	if perm&os.ModeSetgid != 0 {
+		mode |= unix.S_ISGID
+	}
+	if perm&os.ModeSticky != 0 {
+		mode |= unix.S_ISVTX
+	}
+	d, rel := fs.at(p)
+	var fd int
+	var err error
+	for {
+		// O_APPEND goes on afterwards: an os.File opened with it refuses WriteAt
+		// for good, even after F_SETFL clears the flag.
+		if fd, err = unix.Openat(d, rel, flag&^os.O_APPEND|fs.oAny()|unix.O_CLOEXEC, mode); err != unix.EINTR {
+			break
+		}
+	}
+	runtime.KeepAlive(fs)
+	if err != nil {
+		return nil, &os.PathError{Op: "open", Path: p, Err: err}
+	}
+	if err := openedAs(fd, flag); err != nil {
+		unix.Close(fd)
+		return nil, &os.PathError{Op: "open", Path: p, Err: err}
+	}
+	return os.NewFile(uintptr(fd), p), nil
+}
+
+// openedAs leaves fd as os.OpenFile would for open flags flag, with O_APPEND
+// set on the descriptor: an object the runtime poller can wait on (neither a
+// regular file, a directory, nor on darwin a FIFO) is non-blocking.
+func openedAs(fd, flag int) error {
+	if flag&os.O_APPEND != 0 {
+		fl, err := unix.FcntlInt(uintptr(fd), unix.F_GETFL, 0)
+		if err == nil {
+			_, err = unix.FcntlInt(uintptr(fd), unix.F_SETFL, fl|unix.O_APPEND)
+		}
+		if err != nil {
+			return err
+		}
+	}
+	var st unix.Stat_t
+	if err := unix.Fstat(fd, &st); err != nil {
+		return err
+	}
+	switch st.Mode & unix.S_IFMT {
+	case unix.S_IFREG, unix.S_IFDIR, unix.S_IFIFO:
+		return nil
+	}
+	return unix.SetNonblock(fd, true)
+}
+
+// rootFd is the root's descriptor, opened on first use; false while the root
+// cannot be opened.
+func (fs *DarwinFS) rootFd() (int, bool) {
+	if r := fs.root.Load(); r != nil {
+		return r.fd, true
+	}
+	fs.mu.Lock()
+	defer fs.mu.Unlock()
+	if r := fs.root.Load(); r != nil {
+		return r.fd, true
+	}
+	fd, err := unix.Open(fs.rootAbs, unix.O_SEARCH|unix.O_DIRECTORY|unix.O_CLOEXEC|fs.oAny(), 0)
+	if err != nil {
+		return 0, false
+	}
+	fs.root.Store(&rootDir{f: os.NewFile(uintptr(fd), fs.rootAbs), fd: fd})
+	return fd, true
+}
+
+func (fs *DarwinFS) rootHeld() bool {
+	if fs.rootAbs == "" {
+		return false
+	}
+	_, ok := fs.rootFd()
+	return ok
+}
+
+// hLstat is os.Lstat that refuses a symlink in any component but the last. A
+// path in the root is looked up from the root's descriptor.
 func (fs *DarwinFS) hLstat(p string) (os.FileInfo, error) {
 	fi := &HostInfo{name: filepath.Base(p)}
-	if err := unix.Fstatat(unix.AT_FDCWD, p, (*unix.Stat_t)(unsafe.Pointer(&fi.st)), unix.AT_SYMLINK_NOFOLLOW|fs.atAny()); err != nil {
+	d, rel := fs.at(p)
+	var err error
+	if rel == "." {
+		err = unix.Fstat(d, (*unix.Stat_t)(unsafe.Pointer(&fi.st)))
+	} else {
+		err = unix.Fstatat(d, rel, (*unix.Stat_t)(unsafe.Pointer(&fi.st)), unix.AT_SYMLINK_NOFOLLOW|fs.atAny())
+	}
+	runtime.KeepAlive(fs)
+	if err != nil {
 		return nil, &os.PathError{Op: "lstat", Path: p, Err: err}
 	}
 	return fi, nil
 }
 
+// hLstatBeneath is hLstat, which refuses a symlink anywhere on the path.
+func (fs *DarwinFS) hLstatBeneath(p string) (os.FileInfo, error) { return fs.hLstat(p) }
+
 // hParent opens p's parent directory for an *at call on its last component.
 func (fs *DarwinFS) hParent(p string) (*os.File, string, error) {
-	d, err := os.OpenFile(filepath.Dir(p), unix.O_SEARCH|unix.O_DIRECTORY|fs.oAny(), 0)
+	d, err := fs.hOpen(filepath.Dir(p), unix.O_SEARCH|unix.O_DIRECTORY, 0)
 	return d, filepath.Base(p), err
 }
 
@@ -141,7 +228,9 @@ func (fs *DarwinFS) hMkfifo(p string, perm uint32) error {
 	if err := unix.Mkfifo(tmp, perm); err != nil {
 		return err
 	}
-	err := unix.RenameatxNp(unix.AT_FDCWD, tmp, unix.AT_FDCWD, p, unix.RENAME_EXCL|unix.RENAME_NOFOLLOW_ANY)
+	d, rel := fs.at(p)
+	err := unix.RenameatxNp(unix.AT_FDCWD, tmp, d, rel, unix.RENAME_EXCL|unix.RENAME_NOFOLLOW_ANY)
+	runtime.KeepAlive(fs)
 	if err != nil {
 		unix.Unlink(tmp)
 	}
@@ -202,7 +291,9 @@ func (fs *DarwinFS) hReachSock(p string, op func(addr string) error) error {
 // locked, serialized thread and is restored; laboon uses absolute paths and
 // descriptors, never the working directory, so nothing else sees it.
 func (fs *DarwinFS) inDir(p string, call func(dir int, name string) error) error {
-	d, err := unix.Open(filepath.Dir(p), unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC|fs.oAny(), 0)
+	dir, rel := fs.at(filepath.Dir(p))
+	d, err := unix.Openat(dir, rel, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC|fs.oAny(), 0)
+	runtime.KeepAlive(fs)
 	if err != nil {
 		return err
 	}
@@ -232,7 +323,10 @@ func (fs *DarwinFS) hRename(from, to string, exchange bool) error {
 		flags = unix.RENAME_SWAP
 	}
 	flags |= unix.RENAME_NOFOLLOW_ANY
-	return unix.RenameatxNp(unix.AT_FDCWD, from, unix.AT_FDCWD, to, flags)
+	fd, frel := fs.at(from)
+	td, trel := fs.at(to)
+	defer runtime.KeepAlive(fs)
+	return unix.RenameatxNp(fd, frel, td, trel, flags)
 }
 
 func (fs *DarwinFS) hUnlink(p string, dir bool) error {
@@ -240,16 +334,22 @@ func (fs *DarwinFS) hUnlink(p string, dir bool) error {
 	if dir {
 		fl |= unix.AT_REMOVEDIR
 	}
-	return unix.Unlinkat(unix.AT_FDCWD, p, fl)
+	d, rel := fs.at(p)
+	defer runtime.KeepAlive(fs)
+	return unix.Unlinkat(d, rel, fl)
 }
 
 func (fs *DarwinFS) hChmod(p string, mode uint32) error {
-	return unix.Fchmodat(unix.AT_FDCWD, p, mode, unix.AT_SYMLINK_NOFOLLOW|fs.atAny())
+	d, rel := fs.at(p)
+	defer runtime.KeepAlive(fs)
+	return unix.Fchmodat(d, rel, mode, unix.AT_SYMLINK_NOFOLLOW|fs.atAny())
 }
 
 func (fs *DarwinFS) hUtimes(p string, atime, mtime syscall.Timespec) error {
 	ts := []unix.Timespec{unix.Timespec(atime), unix.Timespec(mtime)}
-	return unix.UtimesNanoAt(unix.AT_FDCWD, p, ts, unix.AT_SYMLINK_NOFOLLOW|fs.atAny())
+	d, rel := fs.at(p)
+	defer runtime.KeepAlive(fs)
+	return unix.UtimesNanoAt(d, rel, ts, unix.AT_SYMLINK_NOFOLLOW|fs.atAny())
 }
 
 // FutimesOf sets the open file f's times. Darwin has no futimens in x/sys;
@@ -259,11 +359,16 @@ func FutimesOf(f *os.File, atime, mtime syscall.Timespec) error {
 }
 
 func (fs *DarwinFS) hCloneFile(f *os.File, to string) error {
-	return unix.Fclonefileat(hostFd(f), unix.AT_FDCWD, to, fs.cloneFlags()&^unix.CLONE_NOFOLLOW)
+	d, rel := fs.at(to)
+	defer runtime.KeepAlive(fs)
+	return unix.Fclonefileat(hostFd(f), d, rel, fs.cloneFlags()&^unix.CLONE_NOFOLLOW)
 }
 
 func (fs *DarwinFS) hLink(from, to string) error {
-	return unix.Linkat(unix.AT_FDCWD, from, unix.AT_FDCWD, to, fs.atAny())
+	fd, frel := fs.at(from)
+	td, trel := fs.at(to)
+	defer runtime.KeepAlive(fs)
+	return unix.Linkat(fd, frel, td, trel, fs.atAny())
 }
 
 func (fs *DarwinFS) cloneFlags() int {
@@ -271,7 +376,10 @@ func (fs *DarwinFS) cloneFlags() int {
 }
 
 func (fs *DarwinFS) hClone(from, to string) error {
-	return unix.Clonefileat(unix.AT_FDCWD, from, unix.AT_FDCWD, to, fs.cloneFlags())
+	fd, frel := fs.at(from)
+	td, trel := fs.at(to)
+	defer runtime.KeepAlive(fs)
+	return unix.Clonefileat(fd, frel, td, trel, fs.cloneFlags())
 }
 
 func (fs *DarwinFS) hTruncate(p string, n int64) error {

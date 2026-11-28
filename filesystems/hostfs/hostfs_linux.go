@@ -38,13 +38,6 @@ type LinuxFS struct {
 	root    atomic.Pointer[rootDir]
 }
 
-// rootDir is the root opened O_PATH. The file owns the descriptor and closes it
-// once the backend is gone, so a call that uses fd keeps the backend alive.
-type rootDir struct {
-	f  *os.File
-	fd int
-}
-
 func NewHostFS(rootAbs, upperAbs, workAbs string) HostFS {
 	return newCachedFS(&LinuxFS{rootAbs: rootAbs}, rootAbs, upperAbs)
 }
@@ -94,24 +87,6 @@ func (fs *LinuxFS) beneath(p string) (int, string, uint64) {
 		}
 	}
 	return unix.AT_FDCWD, p, unix.RESOLVE_NO_SYMLINKS
-}
-
-// relUnder is p's path below root, when p is root or a clean path in it.
-func relUnder(root, p string) (string, bool) {
-	var rel string
-	switch {
-	case root == "" || len(p) < len(root) || p[:len(root)] != root:
-		return "", false
-	case root == "/":
-		rel = p[1:]
-	case len(p) == len(root):
-		return "", true
-	case p[len(root)] != '/':
-		return "", false
-	default:
-		rel = p[len(root)+1:]
-	}
-	return rel, cleanRel(rel)
 }
 
 func (fs *LinuxFS) open2(p string, flags int, perm uint32) (int, error) {

@@ -3,6 +3,7 @@
 package hostfs
 
 import (
+	"os"
 	"path/filepath"
 	"strings"
 
@@ -63,4 +64,29 @@ func cleanRel(p string) bool {
 		}
 	}
 	return true
+}
+
+// rootDir is the root opened for lookups below it. The file owns the descriptor and closes it
+// once the backend is gone, so a call that uses fd keeps the backend alive.
+type rootDir struct {
+	f  *os.File
+	fd int
+}
+
+// relUnder is p's path below root, when p is root or a clean path in it.
+func relUnder(root, p string) (string, bool) {
+	var rel string
+	switch {
+	case root == "" || len(p) < len(root) || p[:len(root)] != root:
+		return "", false
+	case root == "/":
+		rel = p[1:]
+	case len(p) == len(root):
+		return "", true
+	case p[len(root)] != '/':
+		return "", false
+	default:
+		rel = p[len(root)+1:]
+	}
+	return rel, cleanRel(rel)
 }
