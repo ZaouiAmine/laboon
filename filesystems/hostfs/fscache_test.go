@@ -288,3 +288,99 @@ func TestCacheDirRemovedAndMade(t *testing.T) {
 		t.Fatalf("a create in the new directory went elsewhere: %v", err)
 	}
 }
+
+// TestCacheAddKeepsOtherMisses checks a create ends only its own path's miss:
+// the other misses are still remembered, and the new path is found.
+func TestCacheAddKeepsOtherMisses(t *testing.T) {
+	c, upper := cacheSetup(t)
+	p, q := filepath.Join(upper, "p"), filepath.Join(upper, "q")
+	for _, x := range []string{p, q} {
+		if _, err := c.hLstat(x); err == nil {
+			t.Fatalf("%s exists before it is made", x)
+		}
+	}
+	f, err := c.hOpen(p, os.O_CREATE|os.O_WRONLY, 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+	if _, err := c.hLstat(p); err != nil {
+		t.Fatalf("the file is missing once made: %v", err)
+	}
+	if !c.absent[q] {
+		t.Fatal("the create forgot another path's miss")
+	}
+}
+
+// TestCacheRenameDirSubtree checks a directory moved over a missing name
+// makes its children found under the new name and gone under the old.
+func TestCacheRenameDirSubtree(t *testing.T) {
+	c, upper := cacheSetup(t)
+	a, b := filepath.Join(upper, "a"), filepath.Join(upper, "b")
+	if err := c.hMkdir(a, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.hMkdir(filepath.Join(a, "x"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.hLstat(filepath.Join(b, "x")); err == nil {
+		t.Fatal("the child exists under the new name before the move")
+	}
+	if _, err := c.hLstatID(filepath.Join(a, "x")); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.hRename(a, b, false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.hLstatID(filepath.Join(b, "x")); err != nil {
+		t.Fatalf("the moved child is not found under the new name: %v", err)
+	}
+	if _, err := c.hLstatID(filepath.Join(a, "x")); err == nil {
+		t.Fatal("the moved child is still found under the old name")
+	}
+}
+
+// TestCacheFileMoveKeepsOthers checks a file's move and remove forget only
+// their own names, and a failed unlink nothing.
+func TestCacheFileMoveKeepsOthers(t *testing.T) {
+	c, upper := cacheSetup(t)
+	f, g, z, k := filepath.Join(upper, "f"), filepath.Join(upper, "g"), filepath.Join(upper, "z"), filepath.Join(upper, "k")
+	for _, p := range []string{f, k} {
+		h, err := c.hOpen(p, os.O_CREATE|os.O_WRONLY, 0o644)
+		if err != nil {
+			t.Fatal(err)
+		}
+		h.Close()
+	}
+	for _, p := range []string{g, z} {
+		if _, err := c.hLstat(p); err == nil {
+			t.Fatalf("%s exists", p)
+		}
+	}
+	for _, p := range []string{f, k} {
+		if _, err := c.hLstatID(p); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := c.hUnlink(filepath.Join(upper, "nope"), false); err == nil {
+		t.Fatal("unlinked a missing file")
+	}
+	if err := c.hRename(f, g, false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.hLstatID(g); err != nil {
+		t.Fatalf("the moved file is not found under the new name: %v", err)
+	}
+	if _, err := c.hLstatID(f); err == nil {
+		t.Fatal("the moved file is still found under the old name")
+	}
+	if err := c.hUnlink(g, false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.hLstatID(g); err == nil {
+		t.Fatal("the removed file is still found")
+	}
+	if _, ok := c.ids[k]; !c.absent[z] || !ok {
+		t.Fatal("a file's move or remove forgot an unrelated path")
+	}
+}
