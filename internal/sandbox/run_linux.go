@@ -394,7 +394,7 @@ func serveGuest(dg *dguest) (code int, err error) {
 	dg.attachStdio()
 	defer dg.detachStdio()
 	for {
-		dg.args.n = 0
+		dg.args = argSet{} // nothing of the last call's reaches the next one's entry stop
 		if err := ch.wait(); err != nil {
 			return 0, err
 		}

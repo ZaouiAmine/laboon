@@ -605,8 +605,8 @@ func serveLoop(g *dguest, cfg Config) (code int, err error) {
 	}
 
 	for {
+		g.args = argSet{} // nothing of the last call's reaches the next one's entry stop
 		if ch.page.kind == msgTraceLocal {
-			g.args = argSet{}
 			// A syscall the stub already served in-guest. Run the entry and
 			// exit stops so a tracer observes it; ptraceSyscallExit leaves the
 			// (possibly edited) result in ch.page.ret, which the stub reads back.
@@ -622,7 +622,6 @@ func serveLoop(g *dguest, cfg Config) (code int, err error) {
 			continue
 		}
 		if ch.page.kind == msgSeccomp {
-			g.args = argSet{}
 			g.seccompCheck()
 			if err := ch.wait(); err != nil {
 				return 0, err
@@ -638,7 +637,6 @@ func serveLoop(g *dguest, cfg Config) (code int, err error) {
 		// ptrace syscall-entry stop: a traced thread blocks here until the
 		// tracer resumes it, which may edit its registers.
 		if !g.ptraceEnter(nr, a) {
-			g.args = argSet{}
 			ch.page.ret = errno(lxEINTR)
 			ch.reply(repResult)
 			if err := ch.wait(); err != nil {

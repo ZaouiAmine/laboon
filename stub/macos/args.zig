@@ -64,6 +64,8 @@ pub fn prefetch(area: [*]u8, traced: bool, n: u64, a: [6]u64) void {
 // guest range faults.
 pub fn apply(area: [*]u8, w: [*]const u8, r: u64) u64 {
     defer drop(area);
+    const h: *tab.Hdr = @ptrCast(@alignCast(area));
+    if (h.flags & tab.APPLY == 0) return r;
     return if (flush(area, w)) r else EFAULT;
 }
 
