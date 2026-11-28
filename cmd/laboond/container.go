@@ -28,6 +28,8 @@ type container struct {
 	tty     bool
 	noNet   bool   // --network none
 	maxMem  uint64 // --memory, 0 for none
+	autoRm  bool   // --rm: removed once its run ends
+	onExit  func() // runs as the run finishes, before done closes
 	created time.Time
 
 	mu       sync.Mutex
@@ -107,6 +109,9 @@ func (c *container) run(allowNet bool) {
 	c.exitCode = code
 	c.mu.Unlock()
 	c.closeAttach()
+	if c.onExit != nil {
+		c.onExit()
+	}
 }
 
 // frame returns a writer that wraps each write in a Docker stdcopy frame for the
