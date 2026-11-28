@@ -47,25 +47,27 @@ fn copyOut(dst: u64, src: u64, n: u64) bool {
     return sig.copyGuest(dst, src, n);
 }
 
-// prefetch copies syscall n's inputs at args a into area. A traced thread
-// copies none: its tracer may change them at the entry stop.
-pub fn prefetch(area: [*]u8, traced: bool, n: u64, a: [6]u64) void {
+// prefetch copies syscall n's inputs at args a into area and reports whether
+// the call's results may be left for apply. A traced thread copies none: its
+// tracer may change them at the entry stop.
+pub fn prefetch(area: [*]u8, traced: bool, n: u64, a: [6]u64) bool {
     const h: *tab.Hdr = @ptrCast(@alignCast(area));
     h.n = 0;
     h.nout = 0;
     h.flags = 0;
-    if (traced) return;
+    if (traced) return false;
     h.flags = tab.APPLY;
     tab.fill(Mem, area, n, a);
+    return true;
 }
 
 // apply copies the results the supervisor left in window w for the call that
-// just returned r and returns the call's result: r, or EFAULT when a result's
-// guest range faults.
-pub fn apply(area: [*]u8, w: [*]const u8, r: u64) u64 {
+// just returned r, when the call entered with them allowed, and returns the
+// call's result: r, or EFAULT when a result's guest range faults. The header's
+// flags cannot tell: the supervisor clears them as it takes the inputs.
+pub fn apply(area: [*]u8, w: [*]const u8, r: u64, allowed: bool) u64 {
     defer drop(area);
-    const h: *tab.Hdr = @ptrCast(@alignCast(area));
-    if (h.flags & tab.APPLY == 0) return r;
+    if (!allowed) return r;
     return if (flush(area, w)) r else EFAULT;
 }
 

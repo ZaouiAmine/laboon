@@ -541,7 +541,7 @@ fn localTraced(frame: [*]u64, r: u64) u64 {
     ch.args[4] = frame[4];
     ch.args[5] = frame[5];
     ch.ret = r;
-    return serveReplies(ch, frame);
+    return serveReplies(ch, frame, false);
 }
 
 // x64gen maps an x86-64 syscall number to the asm-generic number the stub's
@@ -671,7 +671,7 @@ fn seccompCheck(frame: [*]u64) ?u64 {
     ch.nr = frame[8];
     ch.guest_rip = frame[33];
     for (0..6) |i| ch.args[i] = frame[i];
-    const r = serveReplies(ch, frame);
+    const r = serveReplies(ch, frame, false);
     return if (ch.args[0] != 0) r else null;
 }
 
@@ -732,8 +732,8 @@ fn serveSyscall(frame: [*]u64) u64 {
     ch.args[4] = frame[4];
     ch.args[5] = frame[5];
     ch.ret = mem.outPrefix(gen, frame);
-    argarea.prefetch(argArea(ch), ch.stdio & STDIO_TRACED != 0, frame[8], frame[0..6].*);
-    const r = serveReplies(ch, frame);
+    const outs = argarea.prefetch(argArea(ch), ch.stdio & STDIO_TRACED != 0, frame[8], frame[0..6].*);
+    const r = serveReplies(ch, frame, outs);
     if (!tstate.arm64 and @as(i64, @bitCast(r)) >= 0 and cutsFile(frame)) mem.refence();
     // A tracer may have edited the registers during a stop; apply them before
     // the guest resumes, overriding the syscall result in x0.
@@ -753,16 +753,17 @@ pub fn hostCall(nr: u64, args: [6]u64) u64 {
     ch.nr = nr;
     ch.guest_rip = g_frame[33] -% 4;
     ch.args = args;
-    return serveReplies(ch, g_frame);
+    return serveReplies(ch, g_frame, false);
 }
 
 // serveReplies exchanges the posted request and services the supervisor's
-// requests until it replies the final result.
-fn serveReplies(ch: *chan.Chan, frame: [*]u64) u64 {
+// requests until it replies the final result, copying out the results left for
+// it when outs allows them.
+fn serveReplies(ch: *chan.Chan, frame: [*]u64, outs: bool) u64 {
     while (true) {
         chan.exchange(ch);
         if (serveRequest(ch)) continue;
-        if (ch.kind == chan.REP_RESULT) return argarea.apply(argArea(ch), window(ch), ch.ret);
+        if (ch.kind == chan.REP_RESULT) return argarea.apply(argArea(ch), window(ch), ch.ret, outs);
         argarea.drop(argArea(ch));
         switch (ch.kind) {
             chan.REP_FORK => return lcFork(ch, frame),
@@ -906,7 +907,7 @@ fn reportForked(ch: *chan.Chan, pid: u64) void {
 // (a tracer's, while the call is stopped) until its answer.
 fn awaitReply(ch: *chan.Chan) u64 {
     var none = [_]u64{0} ** 34; // no fork or clone is answered here
-    return serveReplies(ch, &none);
+    return serveReplies(ch, &none, false);
 }
 
 // vforkWait holds a CLONE_VFORK parent until the supervisor reports that the
