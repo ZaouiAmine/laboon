@@ -106,3 +106,17 @@ func TestHostConfigLimitsAreHonored(t *testing.T) {
 		t.Error("a --memory 128m container used 512 MiB")
 	}
 }
+
+func TestAutoRemoveRemovesOnExit(t *testing.T) {
+	storeImage(t, "test/probe:latest", probe)
+	d := newDaemon(false)
+	srv := httptest.NewServer(d.router())
+	defer srv.Close()
+	runProbe(t, srv, `{"Image":"test/probe:latest","Entrypoint":["/app","none"],"HostConfig":{"AutoRemove":true}}`)
+	d.mu.Lock()
+	n := len(d.conts)
+	d.mu.Unlock()
+	if n != 0 {
+		t.Fatalf("%d containers left after a --rm run ended", n)
+	}
+}

@@ -43,6 +43,7 @@ type createBody struct {
 	HostConfig   struct {
 		Memory      int64
 		NetworkMode string
+		AutoRemove  bool
 	}
 }
 
@@ -66,6 +67,7 @@ func (d *daemon) containerCreate(w http.ResponseWriter, r *http.Request) {
 	c.image, c.cmd, c.entry = b.Image, b.Cmd, b.Entrypoint
 	c.env, c.workdir, c.user, c.tty = b.Env, b.WorkingDir, b.User, b.Tty
 	c.noNet = b.HostConfig.NetworkMode == "none"
+	c.autoRm = b.HostConfig.AutoRemove
 	if b.HostConfig.Memory > 0 {
 		c.maxMem = uint64(b.HostConfig.Memory)
 	}
@@ -130,6 +132,13 @@ func (d *daemon) containerStart(w http.ResponseWriter, r *http.Request) {
 	select {
 	case <-c.attached:
 	case <-time.After(2 * time.Second):
+	}
+	if c.autoRm {
+		c.onExit = func() {
+			d.mu.Lock()
+			delete(d.conts, c.id)
+			d.mu.Unlock()
+		}
 	}
 	go c.run(d.allowNet)
 	w.WriteHeader(http.StatusNoContent)
