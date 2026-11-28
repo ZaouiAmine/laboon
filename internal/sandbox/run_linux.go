@@ -198,6 +198,13 @@ func Run(ctx context.Context, prog string, cfg Config) (int, error) {
 			fs.killAll()
 			fs.killHops()
 			fs.wg.Wait()
+			// A stub forked as the run ended never checked in, so nothing
+			// else reaps it.
+			for {
+				if _, err := unix.Wait4(-cmd.Process.Pid, nil, 0, nil); err != nil && err != unix.EINTR {
+					break
+				}
+			}
 		})
 	}
 	defer join()
