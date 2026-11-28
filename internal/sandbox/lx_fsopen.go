@@ -6,12 +6,12 @@ import (
 	"io"
 	"os"
 	"path"
+	"strconv"
 	"strings"
 	"sync/atomic"
 
 	"github.com/samyfodil/laboon/core"
 	"github.com/samyfodil/laboon/filesystems/hostfs"
-	"github.com/samyfodil/laboon/filesystems/memfs"
 	"github.com/samyfodil/laboon/internal/namespace"
 )
 
@@ -593,9 +593,10 @@ func (d *dfile) pin() *dfile {
 }
 
 // copyUpPinned is copyUpPin where the host has no O_PATH: the private copy of
-// the pinned lower-layer file a write reopen opens, made once. The copy lives
-// in supervisor memory, so a write reopen of a lower file this way is bounded
-// by memory rather than disk; a host temp file would lift that.
+// the pinned lower-layer file a write reopen opens, made once with the
+// source's mode and owner. It is a file of the run's copy directory whose name
+// goes once it is open, so its space goes with its last description, each of
+// which reads and writes at an offset of its own.
 func (g *dguest) copyUpPinned(d *dfile) (*dfile, lxErrno) {
 	if c := d.pinCopy.Load(); c != nil {
 		return c, 0
@@ -605,34 +606,27 @@ func (g *dguest) copyUpPinned(d *dfile) (*dfile, lxErrno) {
 	if err != nil {
 		return nil, osErrno(err)
 	}
-	mfs := memfs.NewMemFS()
-	n, err := mfs.Create(mfs.Root(), "copy", core.CreateSpec{Kind: core.Reg, Mode: a.Mode&0o7777 | 0o600, Uid: a.Uid, Gid: a.Gid})
+	fs := g.dfs
+	fs.copyOnce.Do(func() { fs.copyFS, fs.copyErr = fs.tmpLayer() })
+	if fs.copyErr != nil {
+		return nil, osErrno(fs.copyErr)
+	}
+	cf, root := fs.copyFS, fs.copyFS.Root()
+	name := "copy-" + strconv.FormatUint(fs.copySeq.Add(1), 10)
+	n, err := cf.Create(root, name, core.CreateSpec{Kind: core.Reg, Mode: a.Mode & 0o7777, Uid: a.Uid, Gid: a.Gid})
 	if err != nil {
 		return nil, osErrno(err)
 	}
 	f, err := n.Open(os.O_RDWR)
+	cf.Remove(root, name, false) // the open file keeps its content
 	if err != nil {
 		return nil, osErrno(err)
 	}
-	b := make([]byte, 1<<20)
-	for off := int64(0); ; {
-		k, err := src.vf.ReadAt(b, off)
-		if k > 0 {
-			if _, werr := f.WriteAt(b[:k], off); werr != nil {
-				f.Close()
-				return nil, osErrno(werr)
-			}
-			off += int64(k)
-		}
-		if err == io.EOF || k == 0 && err == nil {
-			break
-		}
-		if err != nil {
-			f.Close()
-			return nil, osErrno(err)
-		}
+	if _, err := io.Copy(io.NewOffsetWriter(f, 0), io.NewSectionReader(src.vf, 0, 1<<62)); err != nil {
+		f.Close()
+		return nil, osErrno(err)
 	}
-	c := &dfile{gp: src.gp, stub: -1, vf: f, vn: n, fs: g.dfs}
+	c := &dfile{gp: src.gp, stub: -1, vf: f, vn: n, hf: f, fs: fs}
 	c.fx.oflags, c.fx.hasFlags = lxORdwr|lxOLargefile, true
 	c.refs.Store(1)
 	if !d.pinCopy.CompareAndSwap(nil, c) {

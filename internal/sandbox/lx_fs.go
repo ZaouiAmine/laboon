@@ -108,6 +108,11 @@ type dfs struct {
 	netOnce sync.Once
 	net     *dnet // sockets' shared state, set up on first use
 
+	copyOnce sync.Once       // makes copyFS
+	copyFS   hostfs.OwnedDir // where copyUpPinned makes its copies
+	copyErr  error           // copyFS could not be made
+	copySeq  atomic.Uint64   // names the copies
+
 	netReady atomic.Pointer[dnet] // net, for a reader outside netOnce
 	netRefMu sync.Mutex           // guards netRefs
 	netRefs  map[int32]int        // the holds on each live network namespace (netns_refs.go)
