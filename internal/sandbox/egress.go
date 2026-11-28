@@ -38,9 +38,13 @@ const pinTTL = 2 * time.Minute
 func newEgress(cfg Config) *egress {
 	e := &egress{allowDomains: cfg.AllowDomains, allowPorts: cfg.AllowPorts}
 	for _, c := range cfg.AllowCIDRs {
-		if _, n, err := net.ParseCIDR(c); err == nil {
-			e.allowCIDRs = append(e.allowCIDRs, n)
+		_, n, err := net.ParseCIDR(c)
+		if err != nil {
+			// An entry that does not parse still restricts: it admits nothing,
+			// rather than leaving no allowlist and every address open.
+			n = &net.IPNet{IP: net.IPv6zero, Mask: net.CIDRMask(128, 128)}
 		}
+		e.allowCIDRs = append(e.allowCIDRs, n)
 	}
 	return e
 }
