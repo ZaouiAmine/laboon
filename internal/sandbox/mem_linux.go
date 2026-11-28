@@ -65,6 +65,7 @@ type memProc struct {
 	clearTid map[int]uint64 // by thread: the address its exit clears and wakes (CLONE_CHILD_CLEARTID)
 	ownStack map[int]run    // by thread: the stack it unmapped while running on it (unmapOwnStack)
 	obsBuf   []run          // obstacles' scratch for the few it gathers per call
+	ownMem   map[int]int64  // by thread: what its ownStack still counts against the memory cap
 
 	names  map[uint64]fileName    // for /proc/<pid>/maps (unused on Linux: the host's maps name files)
 	shm    map[uint64]*shmAttach  // SysV segments attached, by address
@@ -72,7 +73,7 @@ type memProc struct {
 }
 
 func newMemProc(pid int) *memProc {
-	m := &memProc{refs: 1, clearTid: map[int]uint64{}, ownStack: map[int]run{}, names: map[uint64]fileName{},
+	m := &memProc{refs: 1, clearTid: map[int]uint64{}, ownStack: map[int]run{}, ownMem: map[int]int64{}, names: map[uint64]fileName{},
 		shm: map[uint64]*shmAttach{}, semadj: map[int]map[uint16]int{}}
 	m.setStub(pid)
 	return m
@@ -224,11 +225,13 @@ func (g *dguest) trackAs(addr, n uint64, anon bool) {
 }
 
 // untrack forgets the guest mappings in [addr, addr+n). g.mp.mu held.
-func (g *dguest) untrack(addr, n uint64) {
+func (g *dguest) untrack(addr, n uint64) uint64 {
 	g.mp.vmMu.Lock()
 	defer g.mp.vmMu.Unlock()
-	g.addMem(-int64(g.mp.vm.sub(addr, addr+alignUp(n))))
+	gone := g.mp.vm.sub(addr, addr+alignUp(n))
+	g.addMem(-int64(gone))
 	g.mp.noWrite.sub(addr, addr+alignUp(n))
+	return gone
 }
 
 // notePerm records whether the guest can write [addr, addr+n), just mapped

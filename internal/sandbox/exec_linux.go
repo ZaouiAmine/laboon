@@ -129,6 +129,7 @@ func execve(dg *dguest, dirfd int64, pathAddr, argvAddr, envpAddr uint64, flags 
 	m.noWrite = vmaSet{}
 	m.vmMu.Unlock()
 	clear(m.ownStack)
+	clear(m.ownMem)
 	m.reserved = nil
 	m.fileCode = nil
 	m.sites.reset()
