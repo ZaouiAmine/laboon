@@ -174,3 +174,65 @@ func TestErrKilled(t *testing.T) {
 		t.Fatal("ErrKilled is not sandbox.ErrKilled")
 	}
 }
+
+// An image run gets docker's generated /etc/hosts and /etc/hostname, and with
+// networking an /etc/resolv.conf naming the DNS proxy, unless the caller
+// mounted that path (or a directory above it) itself.
+func TestImageRunFiles(t *testing.T) {
+	img := &oci.Image{Ref: "x", Root: "/img", Config: oci.Config{Cmd: []string{"sh"}}}
+	hosts := "127.0.0.1\tlocalhost\n::1\tlocalhost ip6-localhost ip6-loopback\nfe00::\tip6-localnet\n" +
+		"ff00::\tip6-mcastprefix\nff02::1\tip6-allnodes\nff02::2\tip6-allrouters\n127.0.0.1\tlaboon\n"
+	mine := NewMemFS()
+	cases := []struct {
+		name string
+		opts []Option
+		want map[string]string
+	}{
+		{"default", nil, map[string]string{"/etc/hosts": hosts, "/etc/hostname": "laboon\n"}},
+		{"net", []Option{WithNet()}, map[string]string{"/etc/hosts": hosts, "/etc/hostname": "laboon\n", "/etc/resolv.conf": "nameserver 127.0.0.1\n"}},
+		{"caller hosts", []Option{WithMount("/etc/hosts", mine)}, map[string]string{"/etc/hosts": "", "/etc/hostname": "laboon\n"}},
+		{"caller etc", []Option{WithNet(), WithMount("/etc/", mine)}, map[string]string{"/etc/": ""}},
+	}
+	for _, tc := range cases {
+		cfg, err := imageConfig(img, newOptions(tc.opts))
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := map[string]string{}
+		for _, m := range cfg.Mounts {
+			if m.FS == mine {
+				got[m.Guest] = ""
+				continue
+			}
+			f, err := m.FS.Root().Open(os.O_RDONLY)
+			if err != nil {
+				t.Fatal(err)
+			}
+			b := make([]byte, 512)
+			k, err := f.ReadAt(b, 0)
+			f.Close()
+			if err != nil && err != io.EOF {
+				t.Fatal(err)
+			}
+			got[m.Guest] = string(b[:k])
+		}
+		if !reflect.DeepEqual(got, tc.want) {
+			t.Errorf("%s: mounts %q, want %q", tc.name, got, tc.want)
+		}
+	}
+}
+
+// localhost and the run's hostname resolve in a Debian image, which ships no
+// /etc/hosts of its own.
+func TestImageLocalhost(t *testing.T) {
+	if os.Getenv("LABOON_NET_TESTS") == "" {
+		t.Skip("set LABOON_NET_TESTS=1 to pull from Docker Hub")
+	}
+	var out bytes.Buffer
+	code, err := RunImage(context.Background(), "debian:12",
+		WithArgs("sh", "-c", "getent hosts localhost && getent hosts laboon && head -n1 /etc/hostname"),
+		WithStdout(&out), WithStderr(&out))
+	if err != nil || code != 0 || !strings.Contains(out.String(), "::1") || !strings.Contains(out.String(), "127.0.0.1       laboon") {
+		t.Fatalf("code=%d err=%v out=%q", code, err, out.String())
+	}
+}
