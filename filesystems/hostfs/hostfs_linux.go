@@ -9,6 +9,7 @@ import (
 	"runtime"
 	"sort"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -36,16 +37,102 @@ type LinuxFS struct {
 	rootAbs string
 	mu      sync.Mutex
 	root    atomic.Pointer[rootDir]
+	dirs    *dirCache // open parent directories, nil when they may change under us
 }
 
 func NewHostFS(rootAbs, upperAbs, workAbs string) HostFS {
-	return newCachedFS(&LinuxFS{rootAbs: rootAbs}, rootAbs, upperAbs)
+	fs := &LinuxFS{rootAbs: rootAbs}
+	h := newCachedFS(fs, rootAbs, upperAbs)
+	if c, ok := h.(*CachedFS); ok {
+		// The layers change only through the supervisor, which drops the
+		// directories on any change that removes or moves one.
+		fs.dirs = &dirCache{m: map[string]*dirFd{}, keep: func(d string) bool { return c.inLower(d) || c.inUpper(d) }}
+	}
+	return h
 }
 
 // NewRawHostFS is a host backend confined to root but without the overlay cache,
 // for a writable bind whose directory changes under us (the cache assumes an
 // immutable lower layer).
 func NewRawHostFS(root string) HostFS { return &LinuxFS{rootAbs: root} }
+
+// dirCache keeps parent directories open, so an *at call on a path does not
+// walk the whole path from / again (openat2 from AT_FDCWD) and close it.
+type dirCache struct {
+	mu   sync.Mutex
+	gen  uint64 // drops; a directory opened before one is not kept
+	m    map[string]*dirFd
+	keep func(dir string) bool // whether dir is in a layer, not the supervisor's own files
+}
+
+type dirFd struct {
+	fd   int
+	refs int
+	gone bool // out of the table: closed once its last user is done
+}
+
+// dirsMax bounds the open directories; a full table starts over.
+const dirsMax = 512
+
+// dropDirs closes the open directories at and below dir, or all of them when
+// dir is "".
+func (fs *LinuxFS) dropDirs(dir string) {
+	c := fs.dirs
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.drop(dir)
+	c.mu.Unlock()
+}
+
+func (c *dirCache) drop(dir string) {
+	c.gen++
+	for k, e := range c.m {
+		if dir != "" && k != dir && !strings.HasPrefix(k, dir+"/") {
+			continue
+		}
+		delete(c.m, k)
+		e.gone = true
+		if e.refs == 0 {
+			unix.Close(e.fd)
+		}
+	}
+}
+
+func (c *dirCache) get(fs *LinuxFS, dir string) (*dirFd, error) {
+	c.mu.Lock()
+	if e := c.m[dir]; e != nil {
+		e.refs++
+		c.mu.Unlock()
+		return e, nil
+	}
+	gen := c.gen
+	c.mu.Unlock()
+	fd, err := fs.open2(dir, unix.O_PATH|unix.O_DIRECTORY, 0)
+	if err != nil {
+		return nil, err
+	}
+	e := &dirFd{fd: fd, refs: 1, gone: true}
+	c.mu.Lock()
+	if c.gen == gen && c.m[dir] == nil && c.keep(dir) {
+		if len(c.m) >= dirsMax {
+			c.drop("")
+		}
+		e.gone = false
+		c.m[dir] = e
+	}
+	c.mu.Unlock()
+	return e, nil
+}
+
+func (c *dirCache) put(e *dirFd) {
+	c.mu.Lock()
+	if e.refs--; e.refs == 0 && e.gone {
+		unix.Close(e.fd)
+	}
+	c.mu.Unlock()
+}
 
 // HostPath is the host path of resolved guest path gp under root.
 func HostPath(root, gp string) string { return joinClean(root, gp) }
@@ -115,6 +202,14 @@ func (fs *LinuxFS) atParent(p string, call func(dir int, base string) error) err
 	base := filepath.Base(p)
 	if rel == "" && d != unix.AT_FDCWD {
 		return call(d, base)
+	}
+	if fs.dirs != nil {
+		e, err := fs.dirs.get(fs, filepath.Dir(p))
+		if err != nil {
+			return err
+		}
+		defer fs.dirs.put(e)
+		return call(e.fd, base)
 	}
 	fd, err := unix.Openat2(d, rel, &unix.OpenHow{Flags: unix.O_PATH | unix.O_DIRECTORY | unix.O_CLOEXEC, Resolve: res})
 	if err != nil {

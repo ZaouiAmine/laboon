@@ -453,6 +453,7 @@ func (fs *dfs) close() {
 		fs.top.Persist(fs.ov.store)
 		fs.top.SaveMeta()
 	}
+	fs.upperChanged() // closes the layer directories the host backend holds open
 	for _, d := range []string{fs.upperAbs, fs.workAbs} {
 		if d != "" && (d != fs.upperAbs || !fs.keepUpper) {
 			os.RemoveAll(d)

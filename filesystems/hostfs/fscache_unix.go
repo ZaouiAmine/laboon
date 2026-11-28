@@ -216,7 +216,14 @@ func (c *CachedFS) Changed() {
 	clear(c.absent)
 	clear(c.ids)
 	c.mu.Unlock()
+	if d, ok := c.HostFS.(dirDropper); ok {
+		d.dropDirs("")
+	}
 }
+
+// dirDropper is a HostFS that keeps directories open; dropDirs closes those at
+// and below a directory, or all of them for "".
+type dirDropper interface{ dropDirs(dir string) }
 
 // made forgets that p was missing, once a change that may have made it is
 // done; what is below it, missing before, still is.
@@ -300,6 +307,9 @@ func (c *CachedFS) hRename(from, to string, exchange bool) error {
 
 func (c *CachedFS) hUnlink(p string, dir bool) error {
 	defer c.gone(p)
+	if d, ok := c.HostFS.(dirDropper); ok && dir {
+		defer d.dropDirs(p) // a directory made again at p is a new one
+	}
 	return c.HostFS.hUnlink(p, dir)
 }
 

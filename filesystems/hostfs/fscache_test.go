@@ -226,3 +226,65 @@ func TestCacheAliasedName(t *testing.T) {
 		t.Fatalf("a create through another spelling kept the miss: %v", err)
 	}
 }
+
+// TestCacheDirReplaced checks a directory moved away and made again is the
+// new one for the calls that follow, not the open old one.
+func TestCacheDirReplaced(t *testing.T) {
+	c, upper := cacheSetup(t)
+	a, b := filepath.Join(upper, "a"), filepath.Join(upper, "b")
+	if err := c.hMkdir(a, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.hMkdir(filepath.Join(a, "old"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.hRename(a, b, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.hMkdir(a, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.hLstat(filepath.Join(a, "old")); err == nil {
+		t.Fatal("a lookup in the new directory reached the moved one")
+	}
+	if err := c.hMkdir(filepath.Join(a, "new"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(filepath.Join(a, "new")); err != nil {
+		t.Fatalf("a create in the new directory went elsewhere: %v", err)
+	}
+	if err := c.hUnlink(filepath.Join(a, "new"), true); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.hUnlink(a, true); err != nil {
+		t.Fatalf("the new directory is not empty: %v", err)
+	}
+}
+
+// TestCacheDirRemovedAndMade checks a directory removed and made again is the
+// new one for the calls that follow, not the removed one.
+func TestCacheDirRemovedAndMade(t *testing.T) {
+	c, upper := cacheSetup(t)
+	a := filepath.Join(upper, "a")
+	if err := c.hMkdir(a, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.hMkdir(filepath.Join(a, "x"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.hUnlink(filepath.Join(a, "x"), true); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.hUnlink(a, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.hMkdir(a, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.hMkdir(filepath.Join(a, "y"), 0o755); err != nil {
+		t.Fatalf("a create in the new directory failed: %v", err)
+	}
+	if _, err := os.Lstat(filepath.Join(a, "y")); err != nil {
+		t.Fatalf("a create in the new directory went elsewhere: %v", err)
+	}
+}
