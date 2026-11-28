@@ -1015,7 +1015,8 @@ func (sr *sigRun) setTrap(t *sigThread) {
 
 // parkStopped holds thread t while it is asked to park, as Linux's
 // do_signal_stop: until a SIGCONT, a tracer's release, or a SIGKILL. False if
-// it was not asked.
+// it was not asked, or if a SIGKILL or the end of its stub cut the hold
+// short, so the caller takes the kill instead of parking again.
 func (sr *sigRun) parkStopped(g *dguest, t *sigThread) bool {
 	parked := func() bool {
 		sr.sq.Lock()
@@ -1030,7 +1031,7 @@ func (sr *sigRun) parkStopped(g *dguest, t *sigThread) bool {
 	sr.parkCond.Broadcast() // a stop waits for its threads to park (parkStop)
 	for parked() {
 		if !g.condWaitIntrMask(sr.parkCond, sigBit(sigKILL)) {
-			break
+			return false
 		}
 	}
 	return true
