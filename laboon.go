@@ -20,8 +20,10 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path"
 	"strings"
 
+	"github.com/samyfodil/laboon/core"
 	"github.com/samyfodil/laboon/internal/imageuser"
 	"github.com/samyfodil/laboon/internal/sandbox"
 	"github.com/samyfodil/laboon/oci"
@@ -211,7 +213,53 @@ func imageConfig(img *oci.Image, o *options) (sandbox.Config, error) {
 		return sandbox.Config{}, err
 	}
 	cfg.User = user
+	cfg.Mounts = append(cfg.Mounts, runFiles(cfg)...)
 	return cfg, nil
+}
+
+// runFiles are the files a container runtime generates for a run, as docker
+// does: /etc/hosts and /etc/hostname, and with networking /etc/resolv.conf
+// naming the DNS proxy. Each is an in-memory file mounted over the image's,
+// except where the caller mounted one of its own.
+func runFiles(cfg sandbox.Config) []sandbox.Mount {
+	files := []struct{ at, data string }{
+		{"/etc/hosts", "127.0.0.1\tlocalhost\n" +
+			"::1\tlocalhost ip6-localhost ip6-loopback\n" +
+			"fe00::\tip6-localnet\n" +
+			"ff00::\tip6-mcastprefix\n" +
+			"ff02::1\tip6-allnodes\n" +
+			"ff02::2\tip6-allrouters\n" +
+			"127.0.0.1\t" + sandbox.Hostname + "\n"},
+		{"/etc/hostname", sandbox.Hostname + "\n"},
+	}
+	if cfg.Net {
+		// The supervisor answers every guest query to a :53 nameserver.
+		files = append(files, struct{ at, data string }{"/etc/resolv.conf", "nameserver 127.0.0.1\n"})
+	}
+	mem := NewMemFS().(core.WriteFileSystem)
+	var mounts []sandbox.Mount
+	for _, f := range files {
+		if mountedOver(cfg.Mounts, f.at) {
+			continue
+		}
+		n, err := mem.WriteFile(mem.Root(), path.Base(f.at), core.CreateSpec{Kind: core.Reg, Mode: 0o644}, []byte(f.data))
+		if err != nil {
+			continue // an in-memory write of a new name does not fail
+		}
+		mounts = append(mounts, sandbox.Mount{Guest: f.at, FS: Bind(mem, n)})
+	}
+	return mounts
+}
+
+// mountedOver reports whether one of mounts covers the guest path p.
+func mountedOver(mounts []sandbox.Mount, p string) bool {
+	for _, m := range mounts {
+		at := path.Clean("/" + m.Guest)
+		if at != "/" && (at == p || strings.HasPrefix(p, at+"/")) {
+			return true
+		}
+	}
+	return false
 }
 
 func hasEnv(env []string, key string) bool {

@@ -18,7 +18,7 @@ import (
 // What uname and /proc/sys/kernel report.
 const (
 	utsSysname  = "Linux"
-	utsNodename = "laboon"
+	utsNodename = Hostname
 	utsRelease  = "6.8.0"
 	utsVersion  = "#1 SMP PREEMPT laboon"
 	utsDomain   = "(none)"

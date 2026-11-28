@@ -140,6 +140,9 @@ type Config struct {
 	Control *Control
 }
 
+// Hostname is the node name a run has until the guest sets its own.
+const Hostname = "laboon"
+
 // UserID is the credentials the first process runs as: uid, primary gid and
 // supplementary groups, as an image's USER resolves to.
 type UserID struct {
