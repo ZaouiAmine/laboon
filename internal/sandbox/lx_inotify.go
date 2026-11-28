@@ -48,6 +48,10 @@ const (
 	inOneshot    = 0x80000000
 
 	inQueueMax = 16384
+	// The run's limits on watches and instances, which /proc/sys/fs/inotify
+	// reports, as Linux limits each user.
+	inMaxWatches   = 524288
+	inMaxInstances = 128
 )
 
 type inotify struct {
@@ -92,6 +96,18 @@ func (g *dguest) inotifyInit(flags int64) int64 {
 	d := &dfile{f: r, gp: "anon_inode:inotify", stub: -1}
 	d.fx.in = in
 	g.ov.inotifyMu.Lock()
+	n := 0
+	for _, o := range g.ov.watchers {
+		if o.dn == nil {
+			n++
+		}
+	}
+	if n >= inMaxInstances {
+		g.ov.inotifyMu.Unlock()
+		r.Close()
+		w.Close()
+		return sErr(lxEMFILE)
+	}
 	g.ov.watchers = append(g.ov.watchers, in)
 	g.ov.inotifyMu.Unlock()
 	return g.installD(d, flags|lxORdonly)
@@ -143,10 +159,13 @@ func (g *dguest) inotifyAddWatch(fd int64, pathAddr uint64, mask uint32) int64 {
 			return int64(w.wd)
 		}
 	}
+	if g.ov.nwatch.Add(1) > inMaxWatches {
+		g.ov.nwatch.Add(-1)
+		return sErr(lxENOSPC)
+	}
 	w := &iwatch{wd: in.next, gp: gp, mask: events}
 	in.next++
 	in.watch[w.wd] = w
-	g.ov.nwatch.Add(1)
 	return int64(w.wd)
 }
 

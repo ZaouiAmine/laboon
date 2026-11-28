@@ -291,11 +291,20 @@ func sysTimerCreate(g *dguest, a [6]uint64) int64 {
 			}
 		}
 	}
+	// Each timer holds a signal queue entry, so RLIMIT_SIGPENDING bounds them,
+	// as on Linux.
+	g.dfs.mu.Lock()
+	limit := min(g.ps.rlim[11].cur, timerMax)
+	g.dfs.mu.Unlock()
 	sr.mu.Lock()
 	p := sr.procs[g.tgid]
 	if p == nil {
 		sr.mu.Unlock()
 		return sErr(lxESRCH)
+	}
+	if uint64(len(p.timers)) >= limit {
+		sr.mu.Unlock()
+		return sErr(lxEAGAIN)
 	}
 	pt.p, pt.id = p, p.nextTimer
 	p.nextTimer++

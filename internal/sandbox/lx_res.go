@@ -36,6 +36,10 @@ const (
 	nrOpen      = 1 << 20 // fs.nr_open: the ceiling for RLIMIT_NOFILE
 )
 
+// timerMax is the most POSIX timers a process holds, which RLIMIT_SIGPENDING
+// (resource 11) bounds below it.
+const timerMax = 1 << 20
+
 type rlimit struct{ cur, max uint64 }
 
 func defaultRlimits() [rlimCount]rlimit {
