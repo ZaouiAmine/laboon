@@ -2690,3 +2690,49 @@ func (g *dguest) lstatLocNode(gp string, followLast bool) (namespace.Loc, os.Fil
 	}
 	return loc, core.FileInfo(path.Base(gp), a, loc.Node.ID()), 0, false
 }
+
+// mutateIn resolves the directory that holds gp — a symlink-free path lookup()
+// returned — once and exactly, then runs op on that one directory node. The
+// mutating backend call op makes acts on the node, not on a fresh walk of the
+// path, so a component another thread swaps for a symlink after lookup cannot
+// send the create, remove, rename or link out of the guest's chroot or
+// RESOLVE_BENEATH scope: ResolveExact reports the swap (ErrStale) and the
+// resolution is redone, bounded like openat2's raced lookup (then EAGAIN).
+func (g *dguest) mutateIn(gp string, op func(ploc namespace.Loc) int64) int64 {
+	return g.resolveExactOp(path.Dir(gp), true, op)
+}
+
+// mutateAt is mutateIn for a call that acts on gp itself — chmod, chown,
+// utimens, truncate — rather than on its parent directory. followLast follows a
+// final symlink (gp is already symlink-free, so this only matters if one was
+// swapped in since).
+func (g *dguest) mutateAt(gp string, followLast bool, op func(loc namespace.Loc) int64) int64 {
+	return g.resolveExactOp(gp, followLast, op)
+}
+
+func (g *dguest) resolveExactOp(p string, followLast bool, op func(loc namespace.Loc) int64) int64 {
+	loc, e := g.resolveExact(p, followLast)
+	if e != 0 {
+		return sErr(e)
+	}
+	return op(loc)
+}
+
+// resolveExact resolves p — a symlink-free path a walk returned — once and
+// exactly: a component swapped for a symlink since reads as ErrStale, and the
+// walk is redone, bounded like openat2's raced lookup. It gives EAGAIN if the
+// path will not settle. The caller acts on the returned node, not on a fresh
+// walk of p, so its check and its operation see one object.
+func (g *dguest) resolveExact(p string, followLast bool) (namespace.Loc, lxErrno) {
+	for i := 0; i <= maxRewalks; i++ {
+		loc, err := g.vns().ResolveExact(p, followLast)
+		if errors.Is(err, namespace.ErrStale) {
+			continue
+		}
+		if err != nil {
+			return loc, osErrno(err)
+		}
+		return loc, 0
+	}
+	return namespace.Loc{}, lxEAGAIN
+}

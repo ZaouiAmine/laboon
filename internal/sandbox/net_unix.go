@@ -453,9 +453,9 @@ func (g *dguest) unixTarget(raw []byte) (unixReach, []byte, lxErrno) {
 	if e != 0 {
 		return nil, nil, e
 	}
-	loc, err := g.vns().Resolve(gp, true)
-	if err != nil {
-		return nil, nil, osErrno(err)
+	loc, le := g.resolveExact(gp, true)
+	if le != 0 {
+		return nil, nil, le
 	}
 	return func(op func(*unix.SockaddrUnix) error) error {
 		if s, ok := loc.FS.(core.SocketFS); ok {
@@ -610,12 +610,13 @@ func (g *dguest) bindPath(hfd int, name string) (string, lxErrno) {
 	if e := g.dacCreate(gp); e != 0 {
 		return "", e
 	}
-	ploc, err := g.vns().Resolve(path.Dir(gp), true)
-	if err != nil {
-		return "", osErrno(err)
+	ploc, le := g.resolveExact(path.Dir(gp), true)
+	if le != 0 {
+		return "", le
 	}
 	n := g.netState()
 	var bound string
+	var err error
 	if s, ok := ploc.FS.(core.SocketFS); ok {
 		_, err = s.BindSocket(ploc.Node, path.Base(gp), func(addr string) error {
 			bound = addr

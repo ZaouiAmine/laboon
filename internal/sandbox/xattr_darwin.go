@@ -128,9 +128,9 @@ func (g *dguest) getxattr(gp string, d *dfile, name string, buf uint64, size int
 		n, err = unix.Fgetxattr(fd, name, raw)
 		val = raw[:n]
 	} else {
-		loc, e := g.vns().Resolve(gp, false)
-		if e != nil {
-			return sErr(osErrno(e))
+		loc, e := g.resolveExact(gp, false)
+		if e != 0 {
+			return sErr(e)
 		}
 		if loc.Node.Kind() == core.Symlink && strings.HasPrefix(name, "user.") {
 			return sErr(lxENODATA)
@@ -166,9 +166,9 @@ func (g *dguest) listxattr(gp string, d *dfile, buf uint64, size int64) int64 {
 		n, err = unix.Flistxattr(fd, b)
 		raw = b[:n]
 	} else {
-		loc, e := g.vns().Resolve(gp, false)
-		if e != nil {
-			return sErr(osErrno(e))
+		loc, e := g.resolveExact(gp, false)
+		if e != 0 {
+			return sErr(e)
 		}
 		xn, ok := loc.Node.(core.XattrNode)
 		if !ok {
@@ -229,9 +229,9 @@ func (g *dguest) setxattr(gp string, d *dfile, name string, valAddr uint64, size
 		}
 		err = fsetxattr(fd, name, val, df)
 	} else {
-		loc, e := g.vns().Resolve(gp, false)
-		if e != nil {
-			return sErr(osErrno(e))
+		loc, e := g.resolveExact(gp, false)
+		if e != 0 {
+			return sErr(e)
 		}
 		if k := loc.Node.Kind(); user && k != core.Reg && k != core.Dir {
 			return sErr(lxEPERM)
@@ -257,9 +257,9 @@ func (g *dguest) removexattr(gp string, d *dfile, name string) int64 {
 	if fd, ok := g.inPlaceFd(d); ok {
 		err = unix.Fremovexattr(fd, name)
 	} else {
-		loc, e := g.vns().Resolve(gp, false)
-		if e != nil {
-			return sErr(osErrno(e))
+		loc, e := g.resolveExact(gp, false)
+		if e != 0 {
+			return sErr(e)
 		}
 		xn, ok := loc.Node.(core.XattrNode)
 		if !ok {

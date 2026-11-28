@@ -95,9 +95,9 @@ func (g *dguest) openFifo(gp string, flags int64) int64 {
 // path (hostInterruptibleRead/Write poll the fd), not on the host open.
 func (g *dguest) openFifoHost(gp string, flags int64) (*os.File, lxErrno) {
 	hf := goOpenFlags(flags)&^(os.O_CREATE|os.O_EXCL|os.O_TRUNC) | hostfs.HostONonblock
-	loc, err := g.vns().Resolve(gp, false)
-	if err != nil {
-		return nil, osErrno(err)
+	loc, le := g.resolveExact(gp, false)
+	if le != 0 {
+		return nil, le
 	}
 	nf, err := loc.Node.Open(hf)
 	if err != nil {

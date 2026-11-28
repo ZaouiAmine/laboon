@@ -697,9 +697,9 @@ func (g *dguest) mkSockNode(gp string) lxErrno {
 	}
 	// Create the socket node through the overlay backend, which copies up the
 	// parents and makes the typed node in the writable top.
-	ploc, err := g.vns().Resolve(path.Dir(gp), true)
-	if err != nil {
-		return osErrno(err)
+	ploc, le := g.resolveExact(path.Dir(gp), true)
+	if le != 0 {
+		return le
 	}
 	if _, err := g.create(ploc, gp, core.CreateSpec{Kind: core.Socket, Mode: g.createPerm(0o777)}); err != nil {
 		return osErrno(err)
@@ -1265,9 +1265,9 @@ func (g *dguest) hostUnixConnect(d *dfile, raw, canon []byte) int64 {
 	if e != 0 {
 		return sErr(e)
 	}
-	loc, err := g.vns().Resolve(gp, true)
-	if err != nil {
-		return sErr(osErrno(err))
+	loc, le := g.resolveExact(gp, true)
+	if le != 0 {
+		return sErr(le)
 	}
 	sfs, ok := loc.FS.(core.SocketFS)
 	if !ok {
@@ -1284,7 +1284,7 @@ func (g *dguest) hostUnixConnect(d *dfile, raw, canon []byte) int64 {
 	}
 	n.mu.Unlock()
 	var c net.Conn
-	err = sfs.ReachSocket(loc.Node, func(addr string) error {
+	err := sfs.ReachSocket(loc.Node, func(addr string) error {
 		var err error
 		c, err = net.Dial("unix", addr)
 		return err

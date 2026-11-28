@@ -14,6 +14,7 @@ import (
 
 	"github.com/samyfodil/laboon/core"
 	"github.com/samyfodil/laboon/filesystems/hostfs"
+	"github.com/samyfodil/laboon/internal/namespace"
 )
 
 // Namespace-changing and attribute syscalls over the overlay: rename, link,
@@ -326,15 +327,13 @@ func (g *dguest) unlinkat(dirfd int64, pathAddr uint64, flags int64) int64 {
 	// child. The backend drops the upper copy (recursively for a dir whose top
 	// copy holds only markers) and writes the lower-hiding whiteout — the
 	// upper/DropDir/hideLower dance, now in one place.
-	ploc, err := g.vns().Resolve(path.Dir(gp), true)
-	if err != nil {
-		return sErr(osErrno(err))
-	}
-	if err := ploc.FS.Remove(ploc.Node, path.Base(gp), fi.IsDir()); err != nil {
-		return sErr(osErrno(err))
-	}
-	g.notifyRemoved(gp, fi.IsDir())
-	return 0
+	return g.mutateIn(gp, func(ploc namespace.Loc) int64 {
+		if err := ploc.FS.Remove(ploc.Node, path.Base(gp), fi.IsDir()); err != nil {
+			return sErr(osErrno(err))
+		}
+		g.notifyRemoved(gp, fi.IsDir())
+		return 0
+	})
 }
 
 func (g *dguest) mkdirat(dirfd int64, pathAddr uint64, mode int64) int64 {
@@ -353,15 +352,13 @@ func (g *dguest) mkdirat(dirfd int64, pathAddr uint64, mode int64) int64 {
 	if e := g.dacCreate(gp); e != 0 {
 		return sErr(e)
 	}
-	ploc, err := g.vns().Resolve(path.Dir(gp), true)
-	if err != nil {
-		return sErr(osErrno(err))
-	}
-	if _, err := g.create(ploc, gp, core.CreateSpec{Kind: core.Dir, Mode: g.createPerm(mode)}); err != nil {
-		return sErr(osErrno(err))
-	}
-	g.notify(gp, inCreate|inIsdir, 0)
-	return 0
+	return g.mutateIn(gp, func(ploc namespace.Loc) int64 {
+		if _, err := g.create(ploc, gp, core.CreateSpec{Kind: core.Dir, Mode: g.createPerm(mode)}); err != nil {
+			return sErr(osErrno(err))
+		}
+		g.notify(gp, inCreate|inIsdir, 0)
+		return 0
+	})
 }
 
 func (g *dguest) renameat2(odfd int64, oaddr uint64, ndfd int64, naddr uint64, flags uint32) int64 {
@@ -444,45 +441,37 @@ func (g *dguest) renameat2(odfd int64, oaddr uint64, ndfd int64, naddr uint64, f
 		// (so a merged directory's lower entries move too), renames in the top, and
 		// whiteouts the old path. The sandbox keeps the metadata retarget, cwd move,
 		// and inotify. Exchange keeps the engine below (no FileSystem.Rename flag).
-		ploc, err := g.vns().Resolve(path.Dir(op), true)
-		if err != nil {
-			return sErr(osErrno(err))
-		}
-		dloc, err := g.vns().Resolve(path.Dir(np), true)
-		if err != nil {
-			return sErr(osErrno(err))
-		}
-		if err := ploc.FS.Rename(ploc.Node, path.Base(op), dloc.Node, path.Base(np)); err != nil {
-			return sErr(osErrno(err))
-		}
-		g.ov.retarget(op, np, false)
-		g.dfs.moveCwds(op, np, false)
-		g.notifyMoved(op, np, sfi.IsDir())
-		return 0
+		return g.mutateIn(op, func(ploc namespace.Loc) int64 {
+			return g.mutateIn(np, func(dloc namespace.Loc) int64 {
+				if err := ploc.FS.Rename(ploc.Node, path.Base(op), dloc.Node, path.Base(np)); err != nil {
+					return sErr(osErrno(err))
+				}
+				g.ov.retarget(op, np, false)
+				g.dfs.moveCwds(op, np, false)
+				g.notifyMoved(op, np, sfi.IsDir())
+				return 0
+			})
+		})
 	}
 	// RENAME_EXCHANGE through the overlay backend: it deep-copies both subtrees up
 	// and swaps them atomically in the top. The sandbox keeps the metadata retarget,
 	// cwd move, and inotify.
-	floc, err := g.vns().Resolve(path.Dir(op), true)
-	if err != nil {
-		return sErr(osErrno(err))
-	}
-	tloc, err := g.vns().Resolve(path.Dir(np), true)
-	if err != nil {
-		return sErr(osErrno(err))
-	}
-	xr, ok := floc.FS.(core.ExchangeRenamer)
-	if !ok {
-		return sErr(lxEINVAL)
-	}
-	if err := xr.RenameExchange(floc.Node, path.Base(op), tloc.Node, path.Base(np)); err != nil {
-		return sErr(osErrno(err))
-	}
-	g.ov.retarget(op, np, true)
-	g.dfs.moveCwds(op, np, true)
-	g.notifyMoved(op, np, sfi.IsDir())
-	g.notifyMoved(np, op, dfi.IsDir())
-	return 0
+	return g.mutateIn(op, func(floc namespace.Loc) int64 {
+		return g.mutateIn(np, func(tloc namespace.Loc) int64 {
+			xr, ok := floc.FS.(core.ExchangeRenamer)
+			if !ok {
+				return sErr(lxEINVAL)
+			}
+			if err := xr.RenameExchange(floc.Node, path.Base(op), tloc.Node, path.Base(np)); err != nil {
+				return sErr(osErrno(err))
+			}
+			g.ov.retarget(op, np, true)
+			g.dfs.moveCwds(op, np, true)
+			g.notifyMoved(op, np, sfi.IsDir())
+			g.notifyMoved(np, op, dfi.IsDir())
+			return 0
+		})
+	})
 }
 
 // fdOfPseudo returns the open file behind a /proc/<pid>/fd/<n> magic node, or
@@ -560,39 +549,36 @@ func (g *dguest) linkat(odfd int64, oaddr uint64, ndfd int64, naddr uint64, flag
 	// Hard-link through the overlay backend: it copies the source up (so the
 	// link and its target share one upper inode, and thus one metadata record)
 	// and links it under the new name.
-	sloc, err := g.vns().Resolve(op, false)
-	if err != nil {
-		return sErr(osErrno(err))
-	}
-	// A /proc/<pid>/fd/<n> source names an already-open file: the O_TMPFILE
-	// materialization apk and dpkg use (write an unnamed file, then link
-	// /proc/self/fd/N to its final name). Link the file behind the fd — its data
-	// for an unnamed one, its real path for a named one.
-	if d := fdOfPseudo(sloc.Node); d != nil {
-		if d.fx.unnamed {
-			return g.linkUnnamed(d, np)
-		}
-		if nm := d.name(); strings.HasPrefix(nm, "/") {
-			if sloc, err = g.vns().Resolve(nm, false); err != nil {
-				return sErr(osErrno(err))
+	return g.mutateAt(op, false, func(sloc namespace.Loc) int64 {
+		// A /proc/<pid>/fd/<n> source names an already-open file: the O_TMPFILE
+		// materialization apk and dpkg use (write an unnamed file, then link
+		// /proc/self/fd/N to its final name). Link the file behind the fd — its data
+		// for an unnamed one, its real path for a named one.
+		if d := fdOfPseudo(sloc.Node); d != nil {
+			if d.fx.unnamed {
+				return g.linkUnnamed(d, np)
+			}
+			if nm := d.name(); strings.HasPrefix(nm, "/") {
+				var err error
+				if sloc, err = g.vns().Resolve(nm, false); err != nil {
+					return sErr(osErrno(err))
+				}
 			}
 		}
-	}
-	dloc, err := g.vns().Resolve(path.Dir(np), true)
-	if err != nil {
-		return sErr(osErrno(err))
-	}
-	// A hard link cannot cross filesystems (a pseudo mount like /proc, or any
-	// other mount): Linux returns EXDEV, as does this.
-	if sloc.FS != dloc.FS {
-		return sErr(lxEXDEV)
-	}
-	if _, err := dloc.FS.Link(dloc.Node, path.Base(np), sloc.Node); err != nil {
-		return sErr(osErrno(err))
-	}
-	g.notify(op, inAttrib, 0)
-	g.notify(np, inCreate, 0)
-	return 0
+		return g.mutateIn(np, func(dloc namespace.Loc) int64 {
+			// A hard link cannot cross filesystems (a pseudo mount like /proc, or any
+			// other mount): Linux returns EXDEV, as does this.
+			if sloc.FS != dloc.FS {
+				return sErr(lxEXDEV)
+			}
+			if _, err := dloc.FS.Link(dloc.Node, path.Base(np), sloc.Node); err != nil {
+				return sErr(osErrno(err))
+			}
+			g.notify(op, inAttrib, 0)
+			g.notify(np, inCreate, 0)
+			return 0
+		})
+	})
 }
 
 func (g *dguest) symlinkat(targetAddr uint64, ndfd int64, naddr uint64) int64 {
@@ -615,15 +601,13 @@ func (g *dguest) symlinkat(targetAddr uint64, ndfd int64, naddr uint64) int64 {
 	if e := g.dacCreate(np); e != 0 {
 		return sErr(e)
 	}
-	ploc, err := g.vns().Resolve(path.Dir(np), true)
-	if err != nil {
-		return sErr(osErrno(err))
-	}
-	if _, err := g.create(ploc, np, core.CreateSpec{Kind: core.Symlink, Target: target}); err != nil {
-		return sErr(osErrno(err))
-	}
-	g.notify(np, inCreate, 0)
-	return 0
+	return g.mutateIn(np, func(ploc namespace.Loc) int64 {
+		if _, err := g.create(ploc, np, core.CreateSpec{Kind: core.Symlink, Target: target}); err != nil {
+			return sErr(osErrno(err))
+		}
+		g.notify(np, inCreate, 0)
+		return 0
+	})
 }
 
 func (g *dguest) mknodat(dirfd int64, pathAddr uint64, mode uint32, dev uint64) int64 {
@@ -664,19 +648,17 @@ func (g *dguest) mknodat(dirfd int64, pathAddr uint64, mode uint32, dev uint64) 
 		return sErr(e)
 	}
 	perm := g.createPerm(int64(mode))
-	ploc, err := g.vns().Resolve(path.Dir(np), true)
-	if err != nil {
-		return sErr(osErrno(err))
-	}
-	spec := core.CreateSpec{Kind: kind, Mode: perm}
-	if kind == core.Chardev || kind == core.Blockdev {
-		spec.Rdev = dev
-	}
-	if _, err := g.create(ploc, np, spec); err != nil {
-		return sErr(osErrno(err))
-	}
-	g.notify(np, inCreate, 0)
-	return 0
+	return g.mutateIn(np, func(ploc namespace.Loc) int64 {
+		spec := core.CreateSpec{Kind: kind, Mode: perm}
+		if kind == core.Chardev || kind == core.Blockdev {
+			spec.Rdev = dev
+		}
+		if _, err := g.create(ploc, np, spec); err != nil {
+			return sErr(osErrno(err))
+		}
+		g.notify(np, inCreate, 0)
+		return 0
+	})
 }
 
 // attrTarget is a supervisor-owned anonymous file's descriptor and a stat of it,
@@ -829,19 +811,17 @@ func (g *dguest) fchmodat(dirfd int64, pathAddr uint64, mode uint32, flags int64
 		// the sub-floor override runs in the backend. Without AT_SYMLINK_NOFOLLOW the
 		// final symlink is followed (chmod operates on the target) -- including a
 		// /proc/<pid>/fd/<n> magic link, how a runtime chmods a device it holds open.
-		loc, err := g.vns().Resolve(gp, flags&lxAtSymlinkNofollow == 0)
-		if err != nil {
-			return sErr(osErrno(err))
-		}
-		if loc.Node.Kind() == core.Symlink {
-			return sErr(lxEOPNOTSUPP)
-		}
-		m := mode & 0o7777
-		if err := g.setAttrAt(loc.FS, loc.Node, core.AttrUpdate{Mode: &m}); err != nil {
-			return sErr(osErrno(err))
-		}
-		g.notify(gp, inAttrib, 0)
-		return 0
+		return g.mutateAt(gp, flags&lxAtSymlinkNofollow == 0, func(loc namespace.Loc) int64 {
+			if loc.Node.Kind() == core.Symlink {
+				return sErr(lxEOPNOTSUPP)
+			}
+			m := mode & 0o7777
+			if err := g.setAttrAt(loc.FS, loc.Node, core.AttrUpdate{Mode: &m}); err != nil {
+				return sErr(osErrno(err))
+			}
+			g.notify(gp, inAttrib, 0)
+			return 0
+		})
 	}
 	t, e := g.inPlaceTarget(d)
 	if e != 0 {
@@ -934,37 +914,35 @@ func (g *dguest) fchownat(dirfd int64, pathAddr uint64, uid, gid uint32, flags i
 		// non-symlink; a -1 id leaves that id unchanged. Without AT_SYMLINK_NOFOLLOW
 		// the final symlink is followed (incl. a /proc/<pid>/fd magic link, how a
 		// runtime chowns a device it holds open).
-		loc, err := g.vns().Resolve(gp, flags&lxAtSymlinkNofollow == 0)
-		if err != nil {
-			return sErr(osErrno(err))
-		}
-		cur, ce := g.statGuest(gp)
-		if ce != 0 {
-			return sErr(ce)
-		}
-		isSym := loc.Node.Kind() == core.Symlink
-		perm := cur.mode & 0o7777
-		if loc.Node.Kind() != core.Dir && !isSym {
-			perm &^= 0o4000
-			if perm&0o010 != 0 {
-				perm &^= 0o2000
+		return g.mutateAt(gp, flags&lxAtSymlinkNofollow == 0, func(loc namespace.Loc) int64 {
+			cur, ce := g.statLoc(loc)
+			if ce != 0 {
+				return sErr(ce)
 			}
-		}
-		if uid == ^uint32(0) {
-			uid = cur.uid
-		}
-		if gid == ^uint32(0) {
-			gid = cur.gid
-		}
-		u := core.AttrUpdate{Uid: &uid, Gid: &gid}
-		if !isSym {
-			u.Mode = &perm
-		}
-		if err := g.setAttrAt(loc.FS, loc.Node, u); err != nil {
-			return sErr(osErrno(err))
-		}
-		g.notify(gp, inAttrib, 0)
-		return 0
+			isSym := loc.Node.Kind() == core.Symlink
+			perm := cur.mode & 0o7777
+			if loc.Node.Kind() != core.Dir && !isSym {
+				perm &^= 0o4000
+				if perm&0o010 != 0 {
+					perm &^= 0o2000
+				}
+			}
+			if uid == ^uint32(0) {
+				uid = cur.uid
+			}
+			if gid == ^uint32(0) {
+				gid = cur.gid
+			}
+			u := core.AttrUpdate{Uid: &uid, Gid: &gid}
+			if !isSym {
+				u.Mode = &perm
+			}
+			if err := g.setAttrAt(loc.FS, loc.Node, u); err != nil {
+				return sErr(osErrno(err))
+			}
+			g.notify(gp, inAttrib, 0)
+			return 0
+		})
 	}
 	t, e := g.inPlaceTarget(d)
 	if e != 0 {
@@ -1045,24 +1023,22 @@ func (g *dguest) utimensat(dirfd int64, pathAddr, timesAddr uint64, flags int64)
 		// A pathname (or lower-backed fd) utimes routes through the overlay
 		// Namespace: resolve the node and set its times (copy-up and the host
 		// utimes run in the backend). An omitted time the backend keeps.
-		loc, err := g.vns().Resolve(gp, false)
-		if err != nil {
-			return sErr(osErrno(err))
-		}
-		var u core.AttrUpdate
-		if !omit[0] {
-			a := TsNano(ts[0])
-			u.Atime = &a
-		}
-		if !omit[1] {
-			m := TsNano(ts[1])
-			u.Mtime = &m
-		}
-		if err := g.setAttrAt(loc.FS, loc.Node, u); err != nil {
-			return sErr(osErrno(err))
-		}
-		g.notify(gp, inAttrib, 0)
-		return 0
+		return g.mutateAt(gp, false, func(loc namespace.Loc) int64 {
+			var u core.AttrUpdate
+			if !omit[0] {
+				a := TsNano(ts[0])
+				u.Atime = &a
+			}
+			if !omit[1] {
+				m := TsNano(ts[1])
+				u.Mtime = &m
+			}
+			if err := g.setAttrAt(loc.FS, loc.Node, u); err != nil {
+				return sErr(osErrno(err))
+			}
+			g.notify(gp, inAttrib, 0)
+			return 0
+		})
 	}
 	t, e := g.inPlaceTarget(d)
 	if e != 0 {
@@ -1104,27 +1080,25 @@ func (g *dguest) truncate(pathAddr uint64, length int64) int64 {
 	}
 	// Truncate through the overlay backend: a writable open copies the file up,
 	// and the top copy's descriptor is truncated.
-	loc, err := g.vns().Resolve(gp, true)
-	if err != nil {
-		return sErr(osErrno(err))
-	}
-	if core.IsReadOnly(loc.FS) {
-		return sErr(lxEROFS)
-	}
-	f, err := loc.Node.Open(os.O_WRONLY)
-	if err != nil {
-		return sErr(osErrno(err))
-	}
-	err = g.truncated(func() (int, bool) { return hostFdOf(f) }, func() error { return f.Truncate(length) })
-	if err == nil {
-		g.fileModified(f) // cool any shared, executable mappings of this file
-	}
-	f.Close()
-	if err != nil {
-		return sErr(osErrno(err))
-	}
-	g.notify(gp, inModify, 0)
-	return 0
+	return g.mutateAt(gp, true, func(loc namespace.Loc) int64 {
+		if core.IsReadOnly(loc.FS) {
+			return sErr(lxEROFS)
+		}
+		f, err := loc.Node.Open(os.O_WRONLY)
+		if err != nil {
+			return sErr(osErrno(err))
+		}
+		err = g.truncated(func() (int, bool) { return hostFdOf(f) }, func() error { return f.Truncate(length) })
+		if err == nil {
+			g.fileModified(f) // cool any shared, executable mappings of this file
+		}
+		f.Close()
+		if err != nil {
+			return sErr(osErrno(err))
+		}
+		g.notify(gp, inModify, 0)
+		return 0
+	})
 }
 
 func (g *dguest) ftruncate(fd int64, length int64) int64 {
