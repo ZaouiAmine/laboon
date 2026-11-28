@@ -187,7 +187,7 @@ func store(dir, refFile, ref string, img v1.Image, maxSize int64) (*Image, error
 	flat := mutate.Extract(img)
 	defer flat.Close()
 	if maxSize == 0 {
-		maxSize = 16 << 30
+		maxSize = defaultMaxSize
 	}
 	if err := Unpack(flat, out.Root, maxSize); err != nil {
 		os.RemoveAll(out.Root)
@@ -302,3 +302,6 @@ func clean(name string) (string, bool) {
 }
 
 var errTooLarge = errors.New("image exceeds the unpack size limit")
+
+// defaultMaxSize caps the bytes of an image's regular files, or a layer's.
+const defaultMaxSize = 16 << 30
