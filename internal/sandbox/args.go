@@ -14,8 +14,8 @@ import (
 // from user memory when it starts. A handler reads its inputs through argRead
 // and argGet, which take them from there and go to guest memory for anything
 // not copied. The area is the guest's to write, so loadArgs bounds-checks each
-// record and the bytes are copied out once. argValidate, set by a test, checks
-// every copy against guest memory.
+// record and the bytes are copied out once. argValidate, set by
+// TestArgValidate, checks every copy against guest memory.
 //
 // A handler's results go the other way through putOut: left in the slot's
 // window with a record in the area, which the stub copies to guest memory as
@@ -99,10 +99,11 @@ func (g *dguest) argCopy(addr uint64, b []byte) bool {
 			continue
 		}
 		o := uint64(r.off) + addr - r.addr
-		copy(b, g.argArea()[o:o+uint64(len(b))])
+		c := g.argArea()[o : o+uint64(len(b))]
 		if argValidate {
-			g.argCheck(addr, b)
+			g.argCheck(addr, c)
 		}
+		copy(b, c)
 		return true
 	}
 	return false
@@ -130,11 +131,11 @@ func (g *dguest) argCStr(addr uint64) (string, bool) {
 	return "", false
 }
 
-// argCheck compares a copied input with guest memory. A read that fails (the
-// thread gone, or the range unmapped since by another) leaves nothing to
-// compare.
+// argCheck compares a copied input with guest memory, leaving the window and
+// the results waiting in it as they were. A read that fails (the thread gone,
+// or the range unmapped since by another) leaves nothing to compare.
 func (g *dguest) argCheck(addr uint64, b []byte) {
-	if m, err := g.readMem(addr, len(b)); err == nil && !bytes.Equal(m, b) {
+	if m, err := g.argMem(addr, len(b)); err == nil && !bytes.Equal(m, b) {
 		panic(fmt.Sprintf("laboon: syscall input at %#x copied as %x, memory holds %x", addr, b, m))
 	}
 }

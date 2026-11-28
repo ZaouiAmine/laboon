@@ -18,3 +18,6 @@ func (g *dguest) writeOuts() bool {
 	}
 	return ok
 }
+
+// argMem is n bytes of guest memory at addr, for argCheck.
+func (g *dguest) argMem(addr uint64, n int) ([]byte, error) { return g.readMem(addr, n) }
