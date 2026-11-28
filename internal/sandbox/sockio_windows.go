@@ -356,7 +356,7 @@ func (g *dguest) sendRights(ctl []byte) ([]*dfile, lxErrno) {
 	}
 	for off := 0; off+16 <= len(ctl); {
 		l := int(le64(ctl[off:]))
-		if l < 16 || off+l > len(ctl) {
+		if l < 16 || l > len(ctl)-off {
 			return fail(lxEINVAL)
 		}
 		level, typ := int32(le32(ctl[off+8:])), int32(le32(ctl[off+12:]))

@@ -54,7 +54,7 @@ func (g *dguest) credCmsg(c ucred, room int) ([]byte, uint32) {
 func parseGuestCred(ctl []byte) (ucred, bool) {
 	for off := 0; off+16 <= len(ctl); {
 		clen := int(le64(ctl[off:]))
-		if clen < 16 || off+clen > len(ctl) {
+		if clen < 16 || clen > len(ctl)-off {
 			break
 		}
 		level, typ := int32(le32(ctl[off+8:])), int32(le32(ctl[off+12:]))
