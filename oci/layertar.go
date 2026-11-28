@@ -115,6 +115,7 @@ func ReadTar(r io.Reader, dir string) (*hostfs.Layer, error) {
 	var metas []meta
 	links := map[string]string{} // symlinks made after extraction, by name
 	live := map[string]int{}     // name -> its entry in metas; a later entry replaces it
+	var total int64
 	tr := tar.NewReader(r)
 	for {
 		hdr, err := tr.Next()
@@ -184,6 +185,10 @@ func ReadTar(r io.Reader, dir string) (*hostfs.Layer, error) {
 				m.kind = core.Chardev
 			}
 		default: // regular file, including whiteout and opaque markers
+			if total += hdr.Size; total > defaultMaxSize {
+				root.Close()
+				return nil, errTooLarge
+			}
 			f, err := root.OpenFile(name, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, core.HostMode(mode, false))
 			if err != nil {
 				root.Close()

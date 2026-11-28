@@ -3,6 +3,7 @@ package oci
 import (
 	"archive/tar"
 	"bytes"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -86,5 +87,17 @@ func TestReadTarConfined(t *testing.T) {
 	ReadTar(&buf, store)
 	if _, err := os.Stat(filepath.Join(filepath.Dir(store), "escape")); err == nil {
 		t.Fatal("write escaped the layer store")
+	}
+}
+
+// ReadTar holds a layer's regular files to Unpack's default size limit, so a
+// small tar (a sparse entry, say) cannot fill the disk.
+func TestReadTarSizeLimit(t *testing.T) {
+	var buf bytes.Buffer
+	tw := tar.NewWriter(&buf)
+	tw.WriteHeader(&tar.Header{Name: "big", Typeflag: tar.TypeReg, Mode: 0o644, Size: defaultMaxSize + 1})
+	tw.Flush()
+	if _, err := ReadTar(&buf, t.TempDir()); !errors.Is(err, errTooLarge) {
+		t.Fatalf("ReadTar of a %d-byte file: err %v, want %v", defaultMaxSize+1, err, errTooLarge)
 	}
 }
