@@ -201,3 +201,13 @@ func hostPipe(uint32) (r, w *os.File, err error) { return os.Pipe() }
 
 // hostDevOpen opens the host device behind a synthetic /dev node.
 func hostDevOpen(name string, flag int) (*os.File, error) { return os.OpenFile(name, flag, 0) }
+
+// nofileCeiling is half the supervisor's own RLIMIT_NOFILE (which the Go
+// runtime raised to its hard limit at start), at most Linux's default nr_open.
+func nofileCeiling() uint64 {
+	var r unix.Rlimit
+	if unix.Getrlimit(unix.RLIMIT_NOFILE, &r) != nil {
+		return 1024
+	}
+	return min(uint64(r.Cur)/2, 1<<20)
+}
