@@ -26,6 +26,8 @@ type container struct {
 	workdir string
 	user    string
 	tty     bool
+	noNet   bool   // --network none
+	maxMem  uint64 // --memory, 0 for none
 	created time.Time
 
 	mu       sync.Mutex
@@ -84,13 +86,16 @@ func (c *container) run(allowNet bool) {
 	if len(c.env) > 0 {
 		opts = append(opts, laboon.WithEnv(c.env...))
 	}
+	if c.maxMem > 0 {
+		opts = append(opts, laboon.WithMaxMemory(c.maxMem))
+	}
 	if c.workdir != "" {
 		opts = append(opts, laboon.WithDir(c.workdir))
 	}
 	if c.user != "" {
 		opts = append(opts, laboon.WithUser(c.user))
 	}
-	if allowNet {
+	if allowNet && !c.noNet {
 		opts = append(opts, laboon.WithNet())
 	}
 	code, err := laboon.RunImage(context.Background(), c.image, opts...)
