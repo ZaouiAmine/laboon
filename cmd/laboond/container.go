@@ -34,9 +34,10 @@ type container struct {
 	exitCode int
 	proc     *laboon.Process
 
-	attachMu sync.Mutex // serializes frames onto attachConn
-	attachW  net.Conn   // the hijacked attach connection, nil until attach
-	attached chan struct{}
+	attachMu   sync.Mutex // serializes frames onto attachConn
+	attachW    net.Conn   // the hijacked attach connection, nil until attach
+	attached   chan struct{}
+	attachOnce sync.Once
 
 	done chan struct{} // closed when the run finishes
 }

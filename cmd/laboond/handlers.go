@@ -140,7 +140,11 @@ func (d *daemon) containerWait(w http.ResponseWriter, r *http.Request) {
 	if f, ok := w.(http.Flusher); ok {
 		f.Flush()
 	}
-	<-c.done
+	select {
+	case <-c.done:
+	case <-r.Context().Done(): // the client left, or a container never started
+		return
+	}
 	c.mu.Lock()
 	code := c.exitCode
 	c.mu.Unlock()
@@ -177,12 +181,8 @@ func (d *daemon) containerAttach(w http.ResponseWriter, r *http.Request) {
 	c.attachMu.Lock()
 	c.attachW = conn
 	c.attachMu.Unlock()
-	select {
-	case <-c.attached:
-	default:
-		close(c.attached)
-	}
-	<-c.done // stream the container's output until it exits
+	c.attachOnce.Do(func() { close(c.attached) })
+	<-c.done // stream the container's output until it exits or is removed
 	conn.Close()
 }
 
@@ -196,6 +196,12 @@ func (d *daemon) containerDelete(w http.ResponseWriter, r *http.Request) {
 		apiError(w, http.StatusConflict, "container is running")
 		return
 	}
+	c.mu.Lock()
+	if !c.started { // it never will be now, so nothing else would end its waiters
+		c.started, c.exited = true, true
+		close(c.done)
+	}
+	c.mu.Unlock()
 	d.mu.Lock()
 	delete(d.conts, c.id)
 	d.mu.Unlock()
