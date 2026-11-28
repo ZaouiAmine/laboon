@@ -60,7 +60,7 @@ func main() {
 
 	if *httpAddr != "" {
 		handler := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return srv }, nil)
-		hs := &http.Server{Addr: *httpAddr, Handler: handler}
+		hs := &http.Server{Addr: *httpAddr, Handler: handler, ReadHeaderTimeout: 10 * time.Second}
 		go func() {
 			<-ctx.Done()
 			hs.Close()

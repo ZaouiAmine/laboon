@@ -25,6 +25,9 @@ func (d *daemon) imageCreate(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// maxCreateBody caps a create request's body, the only one laboond reads.
+const maxCreateBody = 4 << 20
+
 type createBody struct {
 	Image        string
 	Cmd          []string
@@ -39,7 +42,7 @@ type createBody struct {
 
 func (d *daemon) containerCreate(w http.ResponseWriter, r *http.Request) {
 	var b createBody
-	if err := json.NewDecoder(r.Body).Decode(&b); err != nil {
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxCreateBody)).Decode(&b); err != nil {
 		apiError(w, http.StatusBadRequest, "bad create body: "+err.Error())
 		return
 	}

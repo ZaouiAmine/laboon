@@ -14,6 +14,7 @@ import (
 	"os/signal"
 	"strings"
 	"syscall"
+	"time"
 )
 
 func main() {
@@ -26,7 +27,7 @@ func main() {
 		log.Fatalf("laboond: listen %s: %v", *host, err)
 	}
 	d := newDaemon(*net_)
-	srv := &http.Server{Handler: d.router()}
+	srv := newServer(d.router())
 
 	stop := make(chan os.Signal, 1)
 	signal.Notify(stop, syscall.SIGINT, syscall.SIGTERM)
@@ -39,6 +40,12 @@ func main() {
 	if err := srv.Serve(ln); err != nil && err != http.ErrServerClosed {
 		log.Fatalf("laboond: serve: %v", err)
 	}
+}
+
+// newServer serves h, dropping a client that takes more than ten seconds
+// to send its request headers.
+func newServer(h http.Handler) *http.Server {
+	return &http.Server{Handler: h, ReadHeaderTimeout: 10 * time.Second}
 }
 
 // listen opens the API listener for a unix:// or tcp:// address.
