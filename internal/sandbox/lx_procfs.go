@@ -858,6 +858,10 @@ func (g *dguest) memOf(fd int64) *memFile {
 	return nil
 }
 
+// nsHandle reports whether m is an open namespace link (/proc/<pid>/ns/*),
+// which has no content: Linux fails read on it with EINVAL.
+func (m *memFile) nsHandle() bool { return m.n != nil && m.n.kind == pLink }
+
 // readAt returns up to n bytes at off, (re)generating the content first when
 // reading from the start; mu held.
 func (m *memFile) readAt(r *dguest, n, off int64) []byte {
@@ -880,7 +884,7 @@ func (g *dguest) memRead(fd int64, bufAddr uint64, n int64) (int64, bool) {
 	if !m.rd {
 		return sErr(lxEBADF), true
 	}
-	if n < 0 {
+	if n < 0 || m.nsHandle() {
 		return sErr(lxEINVAL), true
 	}
 	m.mu.Lock()
@@ -911,7 +915,7 @@ func (g *dguest) memPread(fd int64, bufAddr uint64, n, off int64) (int64, bool) 
 	if !m.rd {
 		return sErr(lxEBADF), true
 	}
-	if n < 0 || off < 0 {
+	if n < 0 || off < 0 || m.nsHandle() {
 		return sErr(lxEINVAL), true
 	}
 	if m.memory != nil {
