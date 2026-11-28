@@ -74,14 +74,7 @@ func Run(ctx context.Context, prog string, cfg Config) (int, error) {
 	}
 	defer unix.Munmap(mem)
 
-	memfd, err := unix.MemfdCreate("lc-stub", unix.MFD_CLOEXEC)
-	if err != nil {
-		return 0, err
-	}
-	// The stub execs from /proc/self/fd/N in the child, where fds 3-5 are
-	// already the ExtraFiles: N must be above them.
-	stubFd, err := unix.FcntlInt(uintptr(memfd), unix.F_DUPFD_CLOEXEC, 10)
-	unix.Close(memfd)
+	stubFd, err := unix.MemfdCreate("lc-stub", unix.MFD_CLOEXEC)
 	if err != nil {
 		return 0, err
 	}
@@ -133,10 +126,13 @@ func Run(ctx context.Context, prog string, cfg Config) (int, error) {
 	fs.feed = std.feed
 	cfg.Stdin, cfg.Stdout, cfg.Stderr = std.files[0], std.files[1], std.files[2]
 
-	cmd := exec.CommandContext(ctx, fmt.Sprintf("/proc/self/fd/%d", stubFd))
+	// The stub execs from its fd 6, which it closes at start with every fd
+	// above 5: os/exec places the ExtraFiles at their slots, where a number
+	// picked here may be taken over in the child as it moves the others.
+	cmd := exec.CommandContext(ctx, "/proc/self/fd/6")
 	cmd.Args = []string{"lc-stub"}
 	cmd.Env = []string{}
-	cmd.ExtraFiles = []*os.File{chanFile, lifeline, xferStub}
+	cmd.ExtraFiles = []*os.File{chanFile, lifeline, xferStub, stubFile}
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = std.files[0], std.files[1], std.files[2]
 	// The stubs form a process group of their own: the lifeline's SIGIO
 	// reaches all of them (see stub.zig), and so does the kill below.
