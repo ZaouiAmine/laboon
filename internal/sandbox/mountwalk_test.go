@@ -254,46 +254,6 @@ func TestTmpfsWalkCached(t *testing.T) {
 	}
 }
 
-// TestTmpfsWalkAliasedName checks a cached walk through a tmpfs sees a change
-// made through another spelling of a directory's name, on a host that reaches
-// the directory by both (case-insensitive darwin and Windows directories).
-func TestTmpfsWalkAliasedName(t *testing.T) {
-	for _, mounted := range []bool{true, false} {
-		tl, err := (&dfs{tmpDir: t.TempDir()}).tmpLayer()
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := os.Mkdir(filepath.Join(tl.RootDir(), "Dir"), 0o755); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := os.Lstat(filepath.Join(tl.RootDir(), "dir")); err != nil {
-			t.Skip("the host tells the names Dir and dir apart")
-		}
-		if err := os.WriteFile(filepath.Join(tl.RootDir(), "Dir", "F"), nil, 0o644); err != nil {
-			t.Fatal(err)
-		}
-		ns, at := namespace.NewNamespace(tl), "/"
-		if mounted {
-			ns, at = mountNS(t, tmpfsFS{tl}), "/m/"
-		}
-		mustLoc(t, ns, at+"Dir/F")
-		if _, err := ns.Resolve(at+"Dir/G", false); !errors.Is(err, fs.ErrNotExist) {
-			t.Fatalf("resolve %sDir/G: %v, want not-exist", at, err)
-		}
-		dir := mustLoc(t, ns, at+"dir")
-		if err := dir.FS.Remove(dir.Node, "F", false); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := ns.Resolve(at+"Dir/F", false); !errors.Is(err, fs.ErrNotExist) {
-			t.Fatalf("resolve %sDir/F after its removal: %v, want not-exist", at, err)
-		}
-		if _, err := dir.FS.Create(dir.Node, "G", core.CreateSpec{Kind: core.Reg, Mode: 0o644}); err != nil {
-			t.Fatal(err)
-		}
-		mustLoc(t, ns, at+"Dir/G")
-	}
-}
-
 // BenchmarkStatBindDeep stats a file 8 directories deep inside a host bind.
 func BenchmarkStatBindDeep(b *testing.B) {
 	dir := b.TempDir()

@@ -67,9 +67,7 @@ func TestCacheForgetsRenamedUpper(t *testing.T) {
 // change through the cache makes it.
 func TestCacheCreateForgetsOnlyItsName(t *testing.T) {
 	c, upper := cacheSetup(t)
-	if !c.exact {
-		t.Skip("the host reaches an object of this temp directory by several paths")
-	}
+	c.exact = true // each object here has one spelling, so the exact mode holds on any host
 	a, b := filepath.Join(upper, "a"), filepath.Join(upper, "b")
 	for _, p := range []string{a, b} {
 		if _, err := c.hLstat(p); err == nil {
@@ -204,11 +202,16 @@ func TestCacheInexactForgetsAll(t *testing.T) {
 // by both (a case-insensitive darwin directory).
 func TestCacheAliasedName(t *testing.T) {
 	c, upper := cacheSetup(t)
-	if err := os.Mkdir(filepath.Join(upper, "Dir"), 0o755); err != nil {
+	if err := os.Mkdir(filepath.Join(upper, "Probe"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := os.Lstat(filepath.Join(upper, "dir")); err != nil {
-		t.Skip("the host tells the names Dir and dir apart")
+	if _, err := os.Lstat(filepath.Join(upper, "probe")); err != nil {
+		// A host that tells the names apart gets one folding case in the upper
+		// layer, which newCachedFS would find inexact.
+		c.HostFS, c.exact = foldFS{HostFS: c.HostFS, root: upper}, false
+	}
+	if err := c.hMkdir(filepath.Join(upper, "Dir"), 0o755); err != nil {
+		t.Fatal(err)
 	}
 	cached := filepath.Join(upper, "Dir", "f")
 	if _, err := c.hLstat(cached); err == nil {
