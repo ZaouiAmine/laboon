@@ -28,6 +28,15 @@ func (r *readOnlyFS) BindSocket(Node, string, func(string) error) (Node, error) 
 	return nil, syscall.EROFS
 }
 
+// LookupPath passes through when the wrapped filesystem can look a path up
+// in one step.
+func (r *readOnlyFS) LookupPath(dir Node, rel string) (Node, error) {
+	if l, ok := r.FileSystem.(PathLooker); ok {
+		return l.LookupPath(dir, rel)
+	}
+	return nil, ErrStepwise
+}
+
 func (r *readOnlyFS) ReachSocket(n Node, op func(addr string) error) error {
 	s, ok := r.FileSystem.(SocketFS)
 	if !ok {

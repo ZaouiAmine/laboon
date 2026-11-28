@@ -18,6 +18,7 @@ func (f *HostDirFS) BindSocket(dir core.Node, name string, bind func(addr string
 	if !ok {
 		return nil, core.ErrSocketUnsupported
 	}
+	defer f.changed(dir.(*HostNode).p)
 	p := path.Join(dir.(*HostNode).p, name)
 	if err := s.hBindSock(f.hp(p), bind); err != nil {
 		return nil, err

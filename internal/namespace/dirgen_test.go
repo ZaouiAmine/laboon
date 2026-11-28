@@ -114,7 +114,7 @@ func (o genOnly) Touch()      { o.g.Touch() }
 func TestResolveCacheGlobalGen(t *testing.T) {
 	ofs, _, _ := cacheTree(t, map[string]string{"a/f": "f", "b/g": "g"})
 	ns := NewNamespace(genOnly{FileSystem: ofs, g: ofs.(Generational)})
-	if ns.dirGen != nil {
+	if ns.rootSrc.dirGen != nil {
 		t.Fatal("a global-generation root is treated as versioned per directory")
 	}
 	mustLoc(t, ns, "/a/f", true)

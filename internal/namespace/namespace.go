@@ -26,19 +26,40 @@ type Namespace struct {
 	// generation is unchanged. A change to the root's name space bumps the
 	// generation and so invalidates every entry; Mount clears the cache since
 	// mounts are not part of the overlay's generation. A root that versions
-	// each directory (dirGen) narrows this: genOf is then its epoch, and an
-	// entry also holds the version of every directory its walk looked in.
+	// each directory (DirGenerational) narrows this: genOf is then its epoch,
+	// and an entry also holds the version of every directory its walk looked
+	// in. A walk may cross into a mounted filesystem that owns its names
+	// (OwnedNames) and stay cacheable, holding that filesystem's versions too.
 	genOf   func() uint64 // nil if the root does not report a generation
 	touch   func()        // bumps the root's generation, for Invalidate
-	dirGen  func(dir string) uint64
+	rootSrc *genSrc
+	srcs    map[string]*genSrc // mount point -> its versions, for a mount that owns its names
 	cacheMu sync.Mutex
 	cache   resolveCache
 }
 
-// dirStamp is a directory a walk looked a name up in, and its version then.
+// genSrc is a filesystem whose versions a cached walk can depend on: the root,
+// or a filesystem that owns its names mounted at mp.
+type genSrc struct {
+	mp     string              // "" for the root
+	whole  func() uint64       // the version of the whole filesystem; unused for the root, whose epoch is an entry's gen
+	dirGen func(string) uint64 // nil if the filesystem versions only the whole
+}
+
+// dirStamp is a version a walk read before it looked: of the names in the
+// namespace directory dir, or with whole of all of src.
 type dirStamp struct {
-	dir string
-	gen uint64
+	src   *genSrc
+	dir   string
+	gen   uint64
+	whole bool
+}
+
+func (s *dirStamp) current() uint64 {
+	if s.whole {
+		return s.src.whole()
+	}
+	return s.src.dirGen(s.dir[len(s.src.mp):])
 }
 
 // resolveKey names a cached answer. followLast is set only for a walk that
@@ -75,16 +96,15 @@ type resolveCache struct {
 	list resolveEnt // sentinel: list.next is the most recent entry
 }
 
-// get returns key's entry if it was stored at generation gen and no directory
-// it stamped has changed since (dirGen nil checks none), marking it recently
-// used. A stale entry is dropped.
-func (c *resolveCache) get(key resolveKey, gen uint64, dirGen func(string) uint64) *resolveEnt {
+// get returns key's entry if it was stored at generation gen and no version it
+// stamped has moved since, marking it recently used. A stale entry is dropped.
+func (c *resolveCache) get(key resolveKey, gen uint64) *resolveEnt {
 	e, ok := c.m[key]
 	if !ok {
 		return nil
 	}
 	c.unlink(e)
-	if e.gen != gen || !e.fresh(dirGen) {
+	if e.gen != gen || !e.fresh() {
 		delete(c.m, key)
 		return nil
 	}
@@ -92,9 +112,9 @@ func (c *resolveCache) get(key resolveKey, gen uint64, dirGen func(string) uint6
 	return e
 }
 
-func (e *resolveEnt) fresh(dirGen func(string) uint64) bool {
-	for _, s := range e.stamps {
-		if dirGen(s.dir) != s.gen {
+func (e *resolveEnt) fresh() bool {
+	for i := range e.stamps {
+		if e.stamps[i].current() != e.stamps[i].gen {
 			return false
 		}
 	}
@@ -155,16 +175,47 @@ func (ns *Namespace) Whiteouted(gp string) bool {
 
 // NewNamespace starts a namespace whose root ("/") is root.
 func NewNamespace(root FileSystem) *Namespace {
-	ns := &Namespace{root: root, mounts: map[string]FileSystem{}}
+	ns := &Namespace{root: root, mounts: map[string]FileSystem{}, srcs: map[string]*genSrc{}}
 	if g, ok := root.(Generational); ok {
 		ns.genOf = g.Gen
 		ns.touch = g.Touch
+		ns.rootSrc = &genSrc{}
 	}
 	if g, ok := root.(DirGenerational); ok {
 		ns.genOf = g.Epoch
-		ns.dirGen = g.DirGen
+		ns.rootSrc.dirGen = g.DirGen
 	}
 	return ns
+}
+
+// setMount attaches mfs at the clean absolute point at, or detaches what is
+// there when mfs is nil, and drops every cached walk.
+func (ns *Namespace) setMount(at string, mfs FileSystem) {
+	delete(ns.srcs, at)
+	if mfs == nil {
+		delete(ns.mounts, at)
+	} else {
+		ns.mounts[at] = mfs
+		if o, ok := mfs.(OwnedNames); ok {
+			src := &genSrc{mp: at, whole: o.Gen}
+			if d, ok := mfs.(DirGenerational); ok {
+				src.whole, src.dirGen = d.Epoch, d.DirGen
+			}
+			ns.srcs[at] = src
+		}
+	}
+	ns.cacheMu.Lock()
+	ns.cache = resolveCache{}
+	ns.cacheMu.Unlock()
+}
+
+// srcOf is the versions of the filesystem mounted at mp, as MountOf names it,
+// or nil when that filesystem keeps none a walk can rely on.
+func (ns *Namespace) srcOf(mp string) *genSrc {
+	if mp == "/" {
+		return ns.rootSrc
+	}
+	return ns.srcs[mp]
 }
 
 // Invalidate marks the resolve cache stale, for a mutation made to the
@@ -195,10 +246,7 @@ func (ns *Namespace) Mount(at string, mfs FileSystem) error {
 	if _, err := ns.Resolve(at, true); err != nil {
 		return err
 	}
-	ns.mounts[at] = mfs
-	ns.cacheMu.Lock()
-	ns.cache = resolveCache{} // mounts changed; mounts are not in the root's generation
-	ns.cacheMu.Unlock()
+	ns.setMount(at, mfs)
 	return nil
 }
 
@@ -207,11 +255,7 @@ func (ns *Namespace) Mount(at string, mfs FileSystem) error {
 // bind the embedder declares works even where the backing filesystem has no
 // such directory. walk enters the mount by path, so no mount point is needed.
 func (ns *Namespace) MountShadow(at string, mfs FileSystem) {
-	at = "/" + clean(at)
-	ns.mounts[at] = mfs
-	ns.cacheMu.Lock()
-	ns.cache = resolveCache{}
-	ns.cacheMu.Unlock()
+	ns.setMount("/"+clean(at), mfs)
 }
 
 // Unmount removes the mount at the given point and reports whether one was
@@ -221,10 +265,7 @@ func (ns *Namespace) Unmount(at string) bool {
 	if _, ok := ns.mounts[at]; !ok {
 		return false
 	}
-	delete(ns.mounts, at)
-	ns.cacheMu.Lock()
-	ns.cache = resolveCache{}
-	ns.cacheMu.Unlock()
+	ns.setMount(at, nil)
 	return true
 }
 
@@ -282,13 +323,13 @@ func (ns *Namespace) resolve(p string, followLast bool, hops int) (Loc, error) {
 	if loc, err, ok := ns.cached(p, followLast, g); ok {
 		return loc, err
 	}
-	st := walkState{dirGen: ns.dirGen}
+	st := walkState{track: true}
 	st.stamps = st.buf[:0]
 	loc, err := ns.walk(p, followLast, 0, &st, "", nil)
-	// Cache only a result that stayed within the versioned overlay root. Skip
-	// it if the walk crossed a mount (a dynamic fs like /proc is not covered by
-	// the overlay's generation, and a /proc/self/fd link can resolve back into
-	// the overlay), or if a mutation bumped the generation during the walk. Of
+	// Cache only a result that stayed within versioned filesystems. Skip it if
+	// the walk crossed into any other mount (a dynamic fs like /proc is covered
+	// by no generation, and a /proc/self/fd link can resolve back into the
+	// overlay), or if a mutation bumped the generation during the walk. Of
 	// the errors only a definite miss is kept: a lookup that failed for another
 	// reason reads as a miss too, and must not stick as one.
 	if st.crossed || ns.genOf() != g {
@@ -313,12 +354,12 @@ func (ns *Namespace) resolve(p string, followLast bool, hops int) (Loc, error) {
 // that is missing or not a link resolves the same either way.
 func (ns *Namespace) cached(p string, followLast bool, g uint64) (Loc, error, bool) {
 	ns.cacheMu.Lock()
-	e := ns.cache.get(resolveKey{p: p}, g, ns.dirGen)
+	e := ns.cache.get(resolveKey{p: p}, g)
 	if e != nil && followLast && e.err == nil && e.loc.Node.Kind() == Symlink {
 		e = nil
 	}
 	if e == nil && followLast {
-		e = ns.cache.get(resolveKey{p: p, followLast: true}, g, ns.dirGen)
+		e = ns.cache.get(resolveKey{p: p, followLast: true}, g)
 	}
 	ns.cacheMu.Unlock()
 	if e == nil {
@@ -338,21 +379,38 @@ func (ns *Namespace) store(e *resolveEnt) {
 	ns.cacheMu.Unlock()
 }
 
-// walkState is what a walk learns besides its result: whether it crossed a
-// mount, whose filesystem the root's generation does not cover, whether it
-// followed a symlink as its final component, and with dirGen set the version
-// of each root directory it looked a name up in, read before the lookup.
+// walkState is what a walk learns besides its result: whether it crossed into
+// a mount no generation covers, whether it followed a symlink as its final
+// component, and with track set the versions it read, each before the lookup
+// it covers: of each directory it looked a name up in, and of each owned
+// mounted filesystem it entered. src is the versions of the filesystem the
+// walk is in.
 type walkState struct {
 	crossed  bool
 	lastLink bool
-	dirGen   func(string) uint64
+	track    bool
+	src      *genSrc
 	stamps   []dirStamp
 	buf      [8]dirStamp
 }
 
 func (st *walkState) lookIn(dir string) {
-	if st.dirGen != nil {
-		st.stamps = append(st.stamps, dirStamp{dir: dir, gen: st.dirGen(dir)})
+	if st.track && st.src != nil && st.src.dirGen != nil {
+		st.stamps = append(st.stamps, dirStamp{src: st.src, dir: dir, gen: st.src.dirGen(dir[len(st.src.mp):])})
+	}
+}
+
+// enter moves the walk into the filesystem whose versions are src (nil for one
+// that keeps none) mounted at mp, as srcOf found them.
+func (ns *Namespace) enter(st *walkState, mp string, src *genSrc) {
+	st.src = src
+	switch {
+	case src == nil:
+		if mp != "/" {
+			st.crossed = true
+		}
+	case st.track && src != ns.rootSrc:
+		st.stamps = append(st.stamps, dirStamp{src: src, gen: src.whole(), whole: true})
 	}
 }
 
@@ -365,7 +423,7 @@ func (ns *Namespace) walkMiss(p string, followLast bool) (string, error, bool) {
 	}
 	g := ns.genOf()
 	ns.cacheMu.Lock()
-	e := ns.cache.get(resolveKey{p: p, followLast: followLast, walk: true}, g, ns.dirGen)
+	e := ns.cache.get(resolveKey{p: p, followLast: followLast, walk: true}, g)
 	ns.cacheMu.Unlock()
 	if e == nil {
 		return "", nil, false
@@ -447,9 +505,8 @@ func (w Walk) Path(ns *Namespace, p string) (string, error) {
 		}
 		keep = ns.genOf != nil && DefinitelyNotExist(err)
 	}
-	st := walkState{}
+	st := walkState{track: keep}
 	if keep {
-		st.dirGen = ns.dirGen
 		st.stamps = st.buf[:0]
 	}
 	loc, err := ns.walk(start+"/"+p, w.FollowLast, 0, &st, "", o)
@@ -473,7 +530,9 @@ func absPath(p string) string {
 }
 
 func (ns *Namespace) walk(p string, followLast bool, hops int, st *walkState, floor string, o *walkOpts) (Loc, error) {
-	cur := ns.at("")
+	best, bestFS := ns.MountOf("/")
+	ns.enter(st, best, ns.srcOf(best))
+	cur := ns.atFrom("/", best, bestFS)
 	// Split raw, not cleaned: path.Clean collapses "a/link/.." to "a" lexically,
 	// which skips following link. POSIX resolves ".." against the symlink target,
 	// so the walk must see each "." / ".." / "" component (handled below) rather
@@ -483,7 +542,13 @@ func (ns *Namespace) walk(p string, followLast bool, hops int, st *walkState, fl
 	for last > 0 && parts[last] == "" {
 		last-- // a trailing slash leaves the final name the last component
 	}
+	// tried is whether the filesystem the walk is in was asked to look up the
+	// rest of the path in one step; off is where parts[i] starts in p.
+	tried, off := false, 0
 	for i, name := range parts {
+		if i > 0 {
+			off += len(parts[i-1]) + 1
+		}
 		switch name {
 		case "", ".":
 			continue
@@ -498,14 +563,15 @@ func (ns *Namespace) walk(p string, followLast bool, hops int, st *walkState, fl
 			if floor != "" && len(par) < len(floor) {
 				par = floor // a confined symlink's "../" cannot climb above the instance root
 			}
-			for d := par; d != ""; {
+			abs := "/" + clean(par)
+			best, bestFS := ns.MountOf(abs)
+			ns.enter(st, best, ns.srcOf(best))
+			for d, top := par, strings.TrimSuffix(best, "/"); len(d) > len(top); {
 				d = parent(d)
-				st.lookIn(d) // at walks down to par from the root
+				st.lookIn(d) // atFrom walks down to par from the mount's root
 			}
-			cur = ns.at(par)
-			if cur.FS != ns.root {
-				st.crossed = true // ".." landed in a mounted (unversioned) filesystem
-			}
+			cur = ns.atFrom(abs, best, bestFS)
+			tried = false
 			continue
 		}
 		childPath := fastJoin(cur.Path, name)
@@ -514,16 +580,21 @@ func (ns *Namespace) walk(p string, followLast bool, hops int, st *walkState, fl
 		// a bind at a path the backing fs lacks still resolves (a mount point
 		// that does exist ends up here too, with the same result).
 		if mfs, ok := ns.mounts[childPath]; ok {
-			st.crossed = true
+			ns.enter(st, childPath, ns.srcs[childPath])
 			cur = Loc{FS: mfs, Node: mfs.Root(), Path: childPath}
+			tried = false
 			continue
 		}
 		if cur.Node.Kind() != Dir {
 			return Loc{}, &fs.PathError{Op: "resolve", Path: p, Err: ErrNotDir}
 		}
-		if cur.FS == ns.root {
-			st.lookIn(cur.Path)
+		if !tried {
+			tried = true
+			if loc, err, done := ns.lookupRest(p, parts, i, last, off, cur, followLast, st, o); done {
+				return loc, err
+			}
 		}
+		st.lookIn(cur.Path)
 		child, err := cur.FS.Lookup(cur.Node, name)
 		if err != nil {
 			if o != nil && o.missingOK && i >= last && errors.Is(err, fs.ErrNotExist) {
@@ -561,7 +632,7 @@ func (ns *Namespace) walk(p string, followLast bool, hops int, st *walkState, fl
 					if err != nil {
 						return Loc{}, err
 					}
-					cur = next
+					cur, tried = next, false
 					continue
 				}
 			}
@@ -609,12 +680,62 @@ func (ns *Namespace) walk(p string, followLast bool, hops int, st *walkState, fl
 			if err != nil {
 				return Loc{}, err
 			}
-			cur = next
+			cur, tried = next, false
 			continue
 		}
 		cur = Loc{FS: cur.FS, Node: child, Path: childPath}
 	}
 	return cur, nil
+}
+
+// lookupRest asks cur's filesystem, when it is a PathLooker, to look up in one
+// step what is left of p from parts[i] (at byte off) to the last name. That
+// needs every one of those parts to be a plain name and no mount point at or
+// below any of them; done is false when the walk must go on a component at a
+// time, as it must too for a final symlink to follow.
+func (ns *Namespace) lookupRest(p string, parts []string, i, last, off int, cur Loc, followLast bool, st *walkState, o *walkOpts) (Loc, error, bool) {
+	pl, ok := cur.FS.(PathLooker)
+	if !ok || i >= last {
+		return Loc{}, nil, false
+	}
+	end := off - 1
+	for _, name := range parts[i : last+1] {
+		if name == "" || name == "." || name == ".." {
+			return Loc{}, nil, false
+		}
+		end += len(name) + 1
+	}
+	rest := p[off:end]
+	for mp := range ns.mounts {
+		if len(mp) <= len(cur.Path) || mp[len(cur.Path)] != '/' || mp[:len(cur.Path)] != cur.Path {
+			continue
+		}
+		if m := mp[len(cur.Path)+1:]; strings.HasPrefix(rest, m) && (len(rest) == len(m) || rest[len(m)] == '/') {
+			return Loc{}, nil, false
+		}
+	}
+	full := cur.Path + "/" + rest
+	if st.track {
+		st.lookIn(cur.Path)
+		for j := len(cur.Path) + 1; j < len(full); j++ {
+			if full[j] == '/' {
+				st.lookIn(full[:j])
+			}
+		}
+	}
+	n, err := pl.LookupPath(cur.Node, rest)
+	switch {
+	case err == nil:
+		if followLast && n.Kind() == Symlink {
+			return Loc{}, nil, false
+		}
+		return Loc{FS: cur.FS, Node: n, Path: full}, nil, true
+	case errors.Is(err, ErrStepwise):
+		return Loc{}, nil, false
+	case o != nil && o.missingOK && errors.Is(err, fs.ErrNotExist):
+		return Loc{FS: cur.FS, Path: full}, nil, true
+	}
+	return Loc{}, err, true
 }
 
 // forLink is o for the walk of a symlink's target: its final component may be
@@ -643,9 +764,9 @@ func (ns *Namespace) MountOf(p string) (string, FileSystem) {
 
 // at returns the location for an absolute path already known to resolve, used
 // for "/" and ".." where no lookup or symlink handling is needed.
-func (ns *Namespace) at(abs string) Loc {
-	abs = "/" + clean(abs)
-	best, bestFS := ns.MountOf(abs)
+// atFrom is that location for the clean absolute abs, which is in bestFS
+// mounted at best as MountOf found them.
+func (ns *Namespace) atFrom(abs, best string, bestFS FileSystem) Loc {
 	// Walk from bestFS root to abs without symlink/mount handling (callers use
 	// this only for "/" and parent of an already-resolved path).
 	cur := Loc{FS: bestFS, Node: bestFS.Root(), Path: strings.TrimSuffix(best, "/")}

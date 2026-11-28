@@ -373,26 +373,26 @@ func (g *dguest) mountFS(target string) int64 {
 // tmpLayer makes a fresh writable filesystem: a confined host directory under
 // the run's temp dir, removed when the run ends. Its backend is rooted at the
 // directory itself, whatever the run's root, so no host call made for the
-// guest's tree follows a symlink the guest put there.
-func (fs *dfs) tmpLayer() (*hostfs.HostDirFS, error) {
+// guest's tree follows a symlink the guest put there. Only the guest changes
+// it, through the layer, so walks through it are kept in the resolve cache.
+func (fs *dfs) tmpLayer() (hostfs.OwnedDir, error) {
 	dir, err := os.MkdirTemp(fs.tmpDir, "lc-mount-")
 	if err != nil {
-		return nil, err
+		return hostfs.OwnedDir{}, err
 	}
 	// The no-symlink resolution refuses a root whose own path has one (/tmp on
 	// macOS).
 	if dir, err = filepath.EvalSymlinks(dir); err != nil {
-		return nil, err
+		return hostfs.OwnedDir{}, err
 	}
-	backing := hostfs.NewHostDirFS(dir, hostfs.NewRawHostFS(dir))
-	backing.SetConfine(true)             // a guest-mutable tree
+	backing := hostfs.NewOwnedDir(dir)
 	backing.SetMeta(core.NewMetaStore()) // carry device-node kind/rdev the placeholder cannot
 	return backing, nil
 }
 
 // tmpfsFS is a tmpfs backed by a run-private host directory: volatile like the
 // kernel's, with host files a MAP_SHARED mapping can map directly.
-type tmpfsFS struct{ *hostfs.HostDirFS }
+type tmpfsFS struct{ hostfs.OwnedDir }
 
 func (tmpfsFS) fsType() uint64 { return tmpfsMagic }
 

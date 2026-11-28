@@ -9,7 +9,9 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 
 	"github.com/samyfodil/laboon/core"
@@ -35,7 +37,64 @@ type HostDirFS struct {
 	// object exists before its guest metadata is recorded, and until then it
 	// would read as root's. One lock per path hash.
 	making [64]sync.RWMutex
+	gens   *dirGens                 // set for an OwnedDir
+	rootN  atomic.Pointer[HostNode] // the root, once it is known to stay one object
 }
+
+// dirGens versions an owned tree's names: one counter per directory path hash,
+// bumped once a change to the names in that directory is done.
+type dirGens struct {
+	epoch, mut atomic.Uint64
+	dirs       [1024]atomic.Uint64
+}
+
+func dirHash(p string) uint32 {
+	p = strings.TrimLeft(p, "/")
+	h := uint32(2166136261)
+	for i := 0; i < len(p); i++ {
+		h = (h ^ uint32(p[i])) * 16777619
+	}
+	return h % 1024
+}
+
+// changed records a finished change to the names in each of the directories
+// dirs (paths as a HostNode holds them) of an owned tree.
+func (f *HostDirFS) changed(dirs ...string) {
+	if f.gens == nil {
+		return
+	}
+	for _, d := range dirs {
+		f.gens.dirs[dirHash(d)].Add(1)
+	}
+	f.gens.mut.Add(1)
+}
+
+// OwnedDir is a HostDirFS over a run-private directory that nothing but it
+// changes, as a tmpfs's backing is. It versions each directory's names, so a
+// resolver may keep the walks through it until a change it made moves them.
+type OwnedDir struct{ *HostDirFS }
+
+// NewOwnedDir is a confined, writable OwnedDir rooted at the host directory
+// root, which must hold no symlink in its own path.
+func NewOwnedDir(root string) OwnedDir {
+	d := NewHostDirFS(root, NewRawHostFS(root))
+	d.SetConfine(true)
+	d.gens = new(dirGens)
+	return OwnedDir{d}
+}
+
+func (d OwnedDir) Gen() uint64   { return d.gens.mut.Load() }
+func (d OwnedDir) Epoch() uint64 { return d.gens.epoch.Load() }
+func (OwnedDir) OwnsNames()      {}
+
+func (d OwnedDir) Touch() {
+	d.gens.epoch.Add(1)
+	d.gens.mut.Add(1)
+}
+
+// DirGen is the version of the names in dir, a path from the root ("" or "/"
+// for the root).
+func (d OwnedDir) DirGen(dir string) uint64 { return d.gens.dirs[dirHash(dir)].Load() }
 
 func (f *HostDirFS) makingLock(p string) *sync.RWMutex {
 	h := uint32(2166136261)
@@ -105,11 +164,70 @@ func (f *HostDirFS) node(p string) (core.Node, error) {
 		}
 		return nil, core.MaybeNotExist("lookup", p, err)
 	}
-	dev, ino := HostDevIno(fi)
-	return &HostNode{fs: f, p: p, kind: HostKind(fi), id: core.NodeID{Dev: dev, Ino: ino}}, nil
+	return f.nodeOf(p, fi), nil
 }
 
-func (f *HostDirFS) Root() core.Node { n, _ := f.node(""); return n }
+func (f *HostDirFS) nodeOf(p string, fi os.FileInfo) *HostNode {
+	dev, ino := HostDevIno(fi)
+	return &HostNode{fs: f, p: p, kind: HostKind(fi), id: core.NodeID{Dev: dev, Ino: ino}}
+}
+
+// heldRoot is a HostFS that reaches its root through a descriptor it holds,
+// so the root it reaches is one object for as long as it lives.
+type heldRoot interface{ rootHeld() bool }
+
+func (f *HostDirFS) Root() core.Node {
+	if r := f.rootN.Load(); r != nil {
+		return r
+	}
+	h, ok := f.h.(heldRoot)
+	held := ok && h.rootHeld()
+	n, err := f.node("")
+	if err != nil {
+		return nil
+	}
+	if held {
+		f.rootN.Store(n.(*HostNode))
+	}
+	return n
+}
+
+// beneathStater is a HostFS whose lstat follows no symlink anywhere on the
+// path, so one call looks a whole path up.
+type beneathStater interface {
+	hLstatBeneath(p string) (os.FileInfo, error)
+}
+
+// LookupPath looks up rel, plain names below dir, with one host lstat that
+// refuses a symlink on the way.
+func (f *HostDirFS) LookupPath(dir core.Node, rel string) (core.Node, error) {
+	b, ok := f.h.(beneathStater)
+	if !ok {
+		return nil, core.ErrStepwise
+	}
+	p := rel
+	if d := dir.(*HostNode).p; d != "" {
+		p = d + "/" + rel
+	}
+	l := f.makingLock(p)
+	l.RLock()
+	defer l.RUnlock()
+	fi, err := b.hLstatBeneath(f.hp(p))
+	if err == nil {
+		return f.nodeOf(p, fi), nil
+	}
+	if !errors.Is(err, syscall.ENOENT) {
+		return nil, core.ErrStepwise
+	}
+	// The last name is the one missing when its directory is there.
+	if i := strings.LastIndexByte(rel, '/'); i >= 0 {
+		pfi, err := b.hLstatBeneath(f.hp(p[:len(p)-len(rel)+i]))
+		if err != nil || HostKind(pfi) != core.Dir {
+			return nil, core.ErrStepwise
+		}
+	}
+	return nil, core.NotExist("lookup", p)
+}
 
 // StatFS reports the statfs of the host filesystem backing n (its own directory,
 // or its parent when n is not one, since the host call opens a directory).
@@ -150,6 +268,7 @@ func (f *HostDirFS) ReadDir(dir core.Node) ([]core.Dirent, error) {
 }
 
 func (f *HostDirFS) Create(dir core.Node, name string, spec core.CreateSpec) (core.Node, error) {
+	defer f.changed(dir.(*HostNode).p)
 	p := path.Join(dir.(*HostNode).p, name)
 	l := f.makingLock(p)
 	l.Lock()
@@ -214,6 +333,7 @@ func (f *HostDirFS) record(id core.NodeID, spec core.CreateSpec) {
 }
 
 func (f *HostDirFS) Link(dir core.Node, name string, target core.Node) (core.Node, error) {
+	defer f.changed(dir.(*HostNode).p)
 	p := path.Join(dir.(*HostNode).p, name)
 	if err := f.h.hLink(f.hp(target.(*HostNode).p), f.hp(p)); err != nil {
 		return nil, err
@@ -222,18 +342,24 @@ func (f *HostDirFS) Link(dir core.Node, name string, target core.Node) (core.Nod
 }
 
 func (f *HostDirFS) Remove(dir core.Node, name string, isDir bool) error {
+	defer f.changed(dir.(*HostNode).p)
 	return f.h.hUnlink(f.hp(path.Join(dir.(*HostNode).p, name)), isDir)
 }
 
 func (f *HostDirFS) Rename(fromDir core.Node, from string, toDir core.Node, to string) error {
+	defer f.changed(fromDir.(*HostNode).p, toDir.(*HostNode).p)
 	return f.h.hRename(f.hp(path.Join(fromDir.(*HostNode).p, from)), f.hp(path.Join(toDir.(*HostNode).p, to)), false)
 }
 
 func (f *HostDirFS) RenameExchange(fromDir core.Node, from string, toDir core.Node, to string) error {
+	defer f.changed(fromDir.(*HostNode).p, toDir.(*HostNode).p)
 	return f.h.hRename(f.hp(path.Join(fromDir.(*HostNode).p, from)), f.hp(path.Join(toDir.(*HostNode).p, to)), true)
 }
 
 func (n *HostNode) ID() core.NodeID { return n.id }
+
+// CloneNode is a copy of n, which nothing changes once made.
+func (n *HostNode) CloneNode() core.Node { c := *n; return &c }
 
 func (n *HostNode) Kind() core.Kind {
 	if n.fs.meta != nil {

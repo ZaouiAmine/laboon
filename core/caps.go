@@ -44,6 +44,30 @@ type DirGenerational interface {
 	DirGen(dir string) uint64
 }
 
+// OwnedNames is a Generational FileSystem whose names nothing but its own
+// methods changes (a run-private tmpfs), so its generation covers every change a
+// walk through it could see wherever it is mounted, and the resolver may cache a
+// walk that crosses into it. A filesystem whose tree also changes beside it (a
+// host bind, a union over another filesystem's directories) must not claim it.
+type OwnedNames interface {
+	Generational
+	OwnsNames()
+}
+
+// ErrStepwise is what a PathLooker returns when it cannot answer a lookup in
+// one step, so the resolver looks the path up a component at a time instead.
+var ErrStepwise = errors.New("vfs: look the path up a component at a time")
+
+// PathLooker is a FileSystem that can look up a relative path of several plain
+// names below dir in one step. It follows no symlink anywhere on the way, the
+// last component's included. It returns the node, a not-exist error only when
+// every component but the last is a directory and the last is absent, or
+// ErrStepwise for anything else (a symlink or a non-directory on the way, an
+// error it cannot place), which the resolver answers by walking the path itself.
+type PathLooker interface {
+	LookupPath(dir Node, rel string) (Node, error)
+}
+
 // Cloner is a Node that can return an independent copy of itself, so a resolver
 // cache never hands out a node another caller might mutate in place (a copy-up
 // rewrites a union node's layer and owner). A node that cannot be cloned safely
