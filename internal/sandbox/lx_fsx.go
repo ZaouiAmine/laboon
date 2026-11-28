@@ -452,6 +452,10 @@ func (g *dguest) renameat2(odfd int64, oaddr uint64, ndfd int64, naddr uint64, f
 		if err != nil {
 			return sErr(osErrno(err))
 		}
+		// A rename cannot cross filesystems: Linux returns EXDEV, and mv copies.
+		if ploc.FS != dloc.FS {
+			return sErr(lxEXDEV)
+		}
 		if err := ploc.FS.Rename(ploc.Node, path.Base(op), dloc.Node, path.Base(np)); err != nil {
 			return sErr(osErrno(err))
 		}
@@ -470,6 +474,9 @@ func (g *dguest) renameat2(odfd int64, oaddr uint64, ndfd int64, naddr uint64, f
 	tloc, err := g.vns().Resolve(path.Dir(np), true)
 	if err != nil {
 		return sErr(osErrno(err))
+	}
+	if floc.FS != tloc.FS {
+		return sErr(lxEXDEV)
 	}
 	xr, ok := floc.FS.(core.ExchangeRenamer)
 	if !ok {
