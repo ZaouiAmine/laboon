@@ -1,6 +1,7 @@
 package sandbox
 
 import (
+	"context"
 	"net"
 	"testing"
 
@@ -115,5 +116,67 @@ func TestEgressStream(t *testing.T) {
 	h, err := p.Start(out)
 	if err != nil || h.RCode != dnsmessage.RCodeRefused || h.ID != 0x2222 {
 		t.Fatalf("got %+v %v, want a refused echo", h, err)
+	}
+}
+
+// A name with an A record but no AAAA is NODATA (NOERROR, no answer) for an
+// AAAA query, not NXDOMAIN; a name with neither stays NXDOMAIN.
+func TestEgressLookupNoData(t *testing.T) {
+	srv, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+	go func() {
+		buf := make([]byte, 512)
+		for {
+			n, from, err := srv.ReadFrom(buf)
+			if err != nil {
+				return
+			}
+			var p dnsmessage.Parser
+			h, err := p.Start(buf[:n])
+			if err != nil {
+				continue
+			}
+			q, err := p.Question()
+			if err != nil {
+				continue
+			}
+			rh := dnsmessage.Header{ID: h.ID, Response: true, Authoritative: true}
+			v4only := q.Name.String() == "v4only.test."
+			if !v4only {
+				rh.RCode = dnsmessage.RCodeNameError
+			}
+			b := dnsmessage.NewBuilder(nil, rh)
+			b.StartQuestions()
+			b.Question(q)
+			b.StartAnswers()
+			if v4only && q.Type == dnsmessage.TypeA {
+				b.AResource(dnsmessage.ResourceHeader{Name: q.Name, Class: dnsmessage.ClassINET, TTL: 30}, dnsmessage.AResource{A: [4]byte{192, 0, 2, 1}})
+			}
+			out, _ := b.Finish()
+			srv.WriteTo(out, from)
+		}
+	}()
+	r := &net.Resolver{PreferGo: true, Dial: func(ctx context.Context, _, _ string) (net.Conn, error) {
+		var d net.Dialer
+		return d.DialContext(ctx, "udp", srv.LocalAddr().String())
+	}}
+	cases := []struct {
+		network, name string
+		want          dnsmessage.RCode
+		ips           int
+	}{
+		{"ip4", "v4only.test.", dnsmessage.RCodeSuccess, 1},
+		{"ip6", "v4only.test.", dnsmessage.RCodeSuccess, 0},
+		{"ip4", "missing.test.", dnsmessage.RCodeNameError, 0},
+		{"ip6", "missing.test.", dnsmessage.RCodeNameError, 0},
+	}
+	for _, c := range cases {
+		ips, rc := resolverLookup(r, c.network, c.name)
+		if rc != c.want || len(ips) != c.ips {
+			t.Errorf("%s %s: rcode %v, %d addresses; want %v, %d", c.network, c.name, rc, len(ips), c.want, c.ips)
+		}
 	}
 }
