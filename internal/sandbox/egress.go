@@ -232,12 +232,23 @@ func (e *egress) serveStream(c net.Conn) {
 // (NXDOMAIN) and a resolver failure (SERVFAIL) from a successful empty result --
 // the guest's resolver treats each very differently.
 func hostLookup(network, name string) ([]net.IP, dnsmessage.RCode) {
+	return resolverLookup(net.DefaultResolver, network, name)
+}
+
+// resolverLookup is hostLookup through r. Go reports a name that exists but
+// has no address of the asked family (NODATA) as not found too, so the name is
+// NXDOMAIN only if it has no address of either family: a guest resolver such as
+// musl's drops the whole name when its AAAA query gets NXDOMAIN.
+func resolverLookup(r *net.Resolver, network, name string) ([]net.IP, dnsmessage.RCode) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	ips, err := net.DefaultResolver.LookupIP(ctx, network, name)
+	ips, err := r.LookupIP(ctx, network, name)
 	if err != nil {
 		var de *net.DNSError
 		if errors.As(err, &de) && de.IsNotFound {
+			if _, err := r.LookupIP(ctx, "ip", name); err == nil {
+				return nil, dnsmessage.RCodeSuccess // NODATA
+			}
 			return nil, dnsmessage.RCodeNameError // NXDOMAIN
 		}
 		return nil, dnsmessage.RCodeServerFailure // SERVFAIL (timeout, refused, ...)
