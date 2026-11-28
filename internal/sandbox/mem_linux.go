@@ -42,7 +42,7 @@ type memProc struct {
 	sites      siteSet // syscall sites rewritten to trap, which a trap must hit
 	fast       int     // of them, with a trampoline
 	strays     int     // stray syscall encodings left to seccomp
-	reserved   []run   // ranges the guest may not unmap, remap or reprotect
+	reserved   runSet  // ranges the guest may not unmap, remap or reprotect
 	fileCode   []fileCode
 	vm         vmaSet       // the guest's mappings: execve's teardown, the memory cap and placement
 	noWrite    vmaSet       // the mapped ranges the guest cannot write (mapped or protected without PROT_WRITE)
@@ -64,6 +64,7 @@ type memProc struct {
 
 	clearTid map[int]uint64 // by thread: the address its exit clears and wakes (CLONE_CHILD_CLEARTID)
 	ownStack map[int]run    // by thread: the stack it unmapped while running on it (unmapOwnStack)
+	obsBuf   []run          // obstacles' scratch for the few it gathers per call
 
 	names  map[uint64]fileName    // for /proc/<pid>/maps (unused on Linux: the host's maps name files)
 	shm    map[uint64]*shmAttach  // SysV segments attached, by address
@@ -202,19 +203,11 @@ func (g *dguest) record(w *rewrite.Result) {
 
 // reserve marks a range the guest may not unmap, remap or reprotect.
 func (g *dguest) reserve(lo, n uint64) {
-	g.mp.reserved = append(g.mp.reserved, run{lo: lo, hi: lo + n})
+	g.mp.reserved.add(lo, lo+n)
 }
 
 func (g *dguest) isReserved(addr, n uint64) bool {
-	if addr < stubHi && addr+n > stubLo {
-		return true
-	}
-	for _, r := range g.mp.reserved {
-		if addr < r.hi && addr+n > r.lo {
-			return true
-		}
-	}
-	return false
+	return addr < stubHi && addr+n > stubLo || g.mp.reserved.overlaps(addr, addr+n)
 }
 
 // track records a guest mapping of [addr, addr+n), in place of any there: for
@@ -433,7 +426,7 @@ func (g *dguest) trampChunk(addr, n uint64) uint64 {
 	for i := range uint64(tries) {
 		for _, c := range []uint64{above + i*step, below - i*step} {
 			lo, hi := min(c, addr), max(c+chunkSize, addr+n)
-			if c < minAddr || hi-lo > reach || g.isReserved(c, chunkSize) || !g.mp.clear(nil, c, c+chunkSize) {
+			if c < minAddr || hi-lo > reach || g.isReserved(c, chunkSize) || !g.mp.clear(obstacleSet{}, c, c+chunkSize) {
 				continue
 			}
 			r := g.host(unix.SYS_MMAP, c, chunkSize, unix.PROT_READ|unix.PROT_WRITE,

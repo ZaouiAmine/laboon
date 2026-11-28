@@ -1,8 +1,10 @@
 package sandbox
 
 import (
+	"cmp"
 	"fmt"
 	"os"
+	"slices"
 	"sort"
 	"strings"
 
@@ -32,7 +34,32 @@ type vmaRun struct {
 // kind merged, and the foreign ranges the host refused.
 type vmaSet struct {
 	r       []vmaRun
-	foreign []run
+	foreign runSet
+}
+
+// runSet is a set of address ranges kept sorted and merged, so that a lookup
+// is a binary search and the set is as long as the gaps in it, not as the
+// number of ranges added.
+type runSet []run
+
+// add puts [lo, hi) in the set, merged with any range it overlaps or touches.
+func (s *runSet) add(lo, hi uint64) {
+	if lo >= hi {
+		return
+	}
+	r := *s
+	i := sort.Search(len(r), func(i int) bool { return r[i].hi >= lo })
+	j := i
+	for ; j < len(r) && r[j].lo <= hi; j++ {
+		lo, hi = min(lo, r[j].lo), max(hi, r[j].hi)
+	}
+	*s = slices.Replace(r, i, j, run{lo: lo, hi: hi})
+}
+
+// overlaps reports whether [lo, hi) meets a range of the set.
+func (s runSet) overlaps(lo, hi uint64) bool {
+	i := sort.Search(len(s), func(i int) bool { return s[i].hi > lo })
+	return i < len(s) && s[i].lo < hi
 }
 
 // mmapLayout is where a process's unplaced mappings go, drawn at execve.
@@ -69,7 +96,7 @@ func drawMmapLayout(stackBase, rlimStack uint64, personality uint32) mmapLayout 
 }
 
 func (s vmaSet) clone() vmaSet {
-	return vmaSet{r: append([]vmaRun(nil), s.r...), foreign: append([]run(nil), s.foreign...)}
+	return vmaSet{r: append([]vmaRun(nil), s.r...), foreign: slices.Clone(s.foreign)}
 }
 
 // add records [lo, hi) as mapped, replacing what was there, and returns how
@@ -146,38 +173,48 @@ func (s *vmaSet) total() uint64 {
 
 // addForeign remembers [lo, hi) as the host's.
 func (s *vmaSet) addForeign(lo, hi uint64) {
-	s.foreign = append(s.foreign, run{lo: lo, hi: hi})
-	sort.Slice(s.foreign, func(i, j int) bool { return s.foreign[i].lo < s.foreign[j].lo })
+	s.foreign.add(lo, hi)
 }
 
-// obstacles is what a mapping may not overlap besides the guest's own: the
-// stub's window and reserved ranges, the foreign ones, the stacks exiting
-// threads unmapped but still run on, and the stack's guard gap, sorted.
-// m.mu held.
-func (m *memProc) obstacles() []run {
-	o := make([]run, 0, len(m.vm.foreign)+len(m.reserved)+len(m.ownStack)+2)
-	o = append(o, run{lo: stubLo, hi: stubHi})
-	o = append(o, m.vm.foreign...)
-	o = append(o, m.reserved...)
+// obstacleSet is what a mapping may not overlap besides the guest's own, as
+// lists each sorted and disjoint: the few ranges gathered per call, and the
+// foreign and reserved sets kept that way.
+type obstacleSet [3][]run
+
+// obstacles is the stub's window and reserved ranges, the foreign ones, the
+// stacks exiting threads unmapped but still run on, and the stack's guard
+// gap. It holds m.obsBuf until the next call. m.mu held.
+func (m *memProc) obstacles() obstacleSet {
+	o := append(m.obsBuf[:0], run{lo: stubLo, hi: stubHi})
 	for _, r := range m.ownStack {
 		o = append(o, run{lo: r.lo, hi: alignUp(r.hi)})
 	}
 	if m.stackLo != 0 {
 		o = append(o, run{lo: m.stackLo - min(m.stackLo, stackGuardGap()), hi: m.stackLo})
 	}
-	sort.Slice(o, func(i, j int) bool { return o[i].lo < o[j].lo })
-	return o
+	slices.SortFunc(o, func(x, y run) int { return cmp.Compare(x.lo, y.lo) })
+	k := 0
+	for _, r := range o[1:] {
+		if r.lo <= o[k].hi {
+			o[k].hi = max(o[k].hi, r.hi)
+		} else {
+			k++
+			o[k] = r
+		}
+	}
+	m.obsBuf = o
+	return obstacleSet{o[:k+1], m.vm.foreign, m.reserved}
 }
 
 // clear reports whether [lo, hi) overlaps neither a guest mapping nor an
 // obstacle.
-func (m *memProc) clear(obs []run, lo, hi uint64) bool {
+func (m *memProc) clear(obs obstacleSet, lo, hi uint64) bool {
 	i := sort.Search(len(m.vm.r), func(i int) bool { return m.vm.r[i].hi > lo })
 	if i < len(m.vm.r) && m.vm.r[i].lo < hi {
 		return false
 	}
 	for _, o := range obs {
-		if o.lo < hi && lo < o.hi {
+		if runSet(o).overlaps(lo, hi) {
 			return false
 		}
 	}
@@ -186,20 +223,29 @@ func (m *memProc) clear(obs []run, lo, hi uint64) bool {
 
 // topDown finds the highest aligned a in [low, high-n] with [a, a+n) clear,
 // as unmapped_area_topdown does.
-func (m *memProc) topDown(obs []run, n, low, high uint64) (uint64, bool) {
+func (m *memProc) topDown(obs obstacleSet, n, low, high uint64) (uint64, bool) {
 	end := high
 	i := sort.Search(len(m.vm.r), func(i int) bool { return m.vm.r[i].lo >= end }) - 1
-	j := sort.Search(len(obs), func(j int) bool { return obs[j].lo >= end }) - 1
+	var j [len(obs)]int
+	for k, o := range obs {
+		j[k] = sort.Search(len(o), func(x int) bool { return o[x].lo >= end }) - 1
+	}
 	for {
-		// The next obstacle down: of the two lists' next, the one reaching higher.
+		// The next obstacle down: of the lists' next, the one reaching higher.
 		var lo, hi uint64
-		found := false
-		if i >= 0 && (j < 0 || m.vm.r[i].hi >= obs[j].hi) {
-			lo, hi, found = m.vm.r[i].lo, m.vm.r[i].hi, true
+		found, from := i >= 0, -1
+		if found {
+			lo, hi = m.vm.r[i].lo, m.vm.r[i].hi
+		}
+		for k, o := range obs {
+			if j[k] >= 0 && (!found || o[j[k]].hi > hi) {
+				lo, hi, found, from = o[j[k]].lo, o[j[k]].hi, true, k
+			}
+		}
+		if from >= 0 {
+			j[from]--
+		} else if found {
 			i--
-		} else if j >= 0 {
-			lo, hi, found = obs[j].lo, obs[j].hi, true
-			j--
 		}
 		gapLo := low
 		if found {
@@ -220,19 +266,29 @@ func (m *memProc) topDown(obs []run, n, low, high uint64) (uint64, bool) {
 
 // bottomUp finds the lowest a in [low, high-n] with [a, a+n) clear, as
 // unmapped_area does.
-func (m *memProc) bottomUp(obs []run, n, low, high uint64) (uint64, bool) {
+func (m *memProc) bottomUp(obs obstacleSet, n, low, high uint64) (uint64, bool) {
 	start := alignUp(low)
 	i := sort.Search(len(m.vm.r), func(i int) bool { return m.vm.r[i].hi > start })
-	j := sort.Search(len(obs), func(j int) bool { return obs[j].hi > start })
+	var j [len(obs)]int
+	for k, o := range obs {
+		j[k] = sort.Search(len(o), func(x int) bool { return o[x].hi > start })
+	}
 	for {
+		// The next obstacle up: of the lists' next, the one starting lower.
 		var lo, hi uint64
-		found := false
-		if i < len(m.vm.r) && (j >= len(obs) || m.vm.r[i].lo <= obs[j].lo) {
-			lo, hi, found = m.vm.r[i].lo, m.vm.r[i].hi, true
+		found, from := i < len(m.vm.r), -1
+		if found {
+			lo, hi = m.vm.r[i].lo, m.vm.r[i].hi
+		}
+		for k, o := range obs {
+			if j[k] < len(o) && (!found || o[j[k]].lo < lo) {
+				lo, hi, found, from = o[j[k]].lo, o[j[k]].hi, true, k
+			}
+		}
+		if from >= 0 {
+			j[from]++
+		} else if found {
 			i++
-		} else if j < len(obs) {
-			lo, hi, found = obs[j].lo, obs[j].hi, true
-			j++
 		}
 		limit := high
 		if found {
@@ -306,7 +362,7 @@ func (m *memProc) placeFresh(l mmapLayout, n uint64) (uint64, bool) {
 // search is the layout's own search, top-down below mmap_base falling back
 // to bottom-up from the legacy base, or bottom-up alone with the legacy
 // layout.
-func (m *memProc) search(obs []run, n uint64) (uint64, bool) {
+func (m *memProc) search(obs obstacleSet, n uint64) (uint64, bool) {
 	if !m.lay.legacy {
 		if a, ok := m.topDown(obs, n, max(minAddr, pageSize), m.lay.base); ok {
 			return a, true

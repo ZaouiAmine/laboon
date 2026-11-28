@@ -59,12 +59,7 @@ func (m *memProc) ptraceInternalPC(pc uint64) bool {
 	if m.sites.load().has(pc) {
 		return true
 	}
-	for _, r := range m.reserved {
-		if pc >= r.lo && pc < r.hi {
-			return true
-		}
-	}
-	return false
+	return m.reserved.overlaps(pc, pc+1)
 }
 
 // ptraceSP is the guest stack pointer at the trapped syscall, from the stub's
