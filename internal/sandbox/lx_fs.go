@@ -1199,14 +1199,25 @@ func (g *dguest) walk(w namespace.Walk, p string) (string, lxErrno) {
 // walkAt resolves the guest path argument p, relative to dirfd, to the
 // symlink-free path it names.
 func (g *dguest) walkAt(dirfd int64, p string, followLast bool) (string, lxErrno) {
+	loc, e := g.walkLocAt(dirfd, p, followLast)
+	return loc.Path, e
+}
+
+// walkLocAt is walkAt with the location the walk found, which has no node
+// when the final name does not exist.
+func (g *dguest) walkLocAt(dirfd int64, p string, followLast bool) (namespace.Loc, lxErrno) {
 	w := namespace.Walk{Root: g.rootDir(), FollowLast: followLast}
 	if !path.IsAbs(p) {
 		var e lxErrno
 		if w.Start, e = g.startDir(dirfd); e != 0 {
-			return "", e
+			return namespace.Loc{}, e
 		}
 	}
-	return g.walk(w, p)
+	loc, err := w.Loc(g.vns(), p)
+	if err != nil {
+		return namespace.Loc{}, osErrno(err)
+	}
+	return loc, 0
 }
 
 // startDir is the directory a relative path from dirfd starts at.
@@ -1250,26 +1261,32 @@ func (g *dguest) linkTarget(gp string) (t string, ok, magic bool) {
 // lookup resolves a guest path argument (dirfd-relative) to a symlink-free
 // guest path.
 func (g *dguest) lookup(dirfd int64, pathAddr uint64, followLast bool) (string, lxErrno) {
+	loc, e := g.lookupLoc(dirfd, pathAddr, followLast)
+	return loc.Path, e
+}
+
+// lookupLoc is lookup with the location the walk found (walkLocAt).
+func (g *dguest) lookupLoc(dirfd int64, pathAddr uint64, followLast bool) (namespace.Loc, lxErrno) {
 	p, err := g.readCStr(pathAddr)
 	if err != nil {
-		return "", lxEFAULT
+		return namespace.Loc{}, lxEFAULT
 	}
 	if p == "" {
-		return "", lxENOENT
+		return namespace.Loc{}, lxENOENT
 	}
 	if len(p) >= 4096 {
-		return "", lxENAMETOOLONG
+		return namespace.Loc{}, lxENAMETOOLONG
 	}
 	// A trailing slash follows a final symlink and requires a directory.
 	slash := len(p) > 1 && p[len(p)-1] == '/'
-	gp, e := g.walkAt(dirfd, p, followLast || slash)
+	loc, e := g.walkLocAt(dirfd, p, followLast || slash)
 	if e != 0 || !slash {
-		return gp, e
+		return loc, e
 	}
-	if fi, e := g.lstatGuest(gp); e == 0 && !fi.IsDir() {
-		return "", lxENOTDIR
+	if fi, e := g.lstatGuest(loc.Path); e == 0 && !fi.IsDir() {
+		return namespace.Loc{}, lxENOTDIR
 	}
-	return gp, 0
+	return loc, 0
 }
 
 // ---- syscall handlers --------------------------------------------------------
@@ -2222,16 +2239,21 @@ func (g *dguest) statPath(dirfd int64, pathAddr uint64, flags int64) (lxStat, lx
 		return g.fdStat(dirfd)
 	}
 	follow := flags&lxAtSymlinkNofollow == 0
-	gp, errno := g.lookup(dirfd, pathAddr, follow)
+	loc, errno := g.lookupLoc(dirfd, pathAddr, follow)
 	if errno != 0 {
 		return lxStat{}, errno
 	}
 	if follow {
-		if s, e, ok := g.fdLinkStat(gp); ok {
+		if s, e, ok := g.fdLinkStat(loc.Path); ok {
 			return s, e
 		}
 	}
-	return g.statGuest(gp)
+	// The walk's own location is stated, not found again by a second walk.
+	st, e := g.statLoc(loc)
+	if g.ov.mk.await(loc.Path) {
+		return g.statNode(loc.Path)
+	}
+	return st, e
 }
 
 // applyInitDir points the init process at cfg.Dir (the image's WorkingDir, or
@@ -2303,15 +2325,23 @@ func (g *dguest) statGuest(gp string) (lxStat, lxErrno) {
 }
 
 func (g *dguest) statNode(gp string) (lxStat, lxErrno) {
-	if fi, e, ok := g.ttyLstat(gp); ok {
+	return g.statLoc(namespace.Loc{Path: gp})
+}
+
+// statLoc is statNode for loc, where a walk found loc.Path; a location
+// without a node is resolved.
+func (g *dguest) statLoc(loc namespace.Loc) (lxStat, lxErrno) {
+	if fi, e, ok := g.ttyLstat(loc.Path); ok {
 		if e != 0 {
 			return lxStat{}, e
 		}
 		return g.linuxStat(fi), 0
 	}
-	loc, err := g.vns().Resolve(gp, false)
-	if err != nil {
-		return lxStat{}, osErrno(err)
+	if loc.Node == nil {
+		var err error
+		if loc, err = g.vns().Resolve(loc.Path, false); err != nil {
+			return lxStat{}, osErrno(err)
+		}
 	}
 	a, err := loc.Node.Stat()
 	if err != nil {

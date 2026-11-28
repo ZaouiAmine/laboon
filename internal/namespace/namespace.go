@@ -459,6 +459,16 @@ type walkOpts struct {
 // resolves to the object it names: a path in the namespace whatever the root,
 // or the link itself.
 func (w Walk) Path(ns *Namespace, p string) (string, error) {
+	loc, err := w.Loc(ns, p)
+	if err != nil {
+		return "", err
+	}
+	return loc.Path, nil
+}
+
+// Loc is Path's answer with the location it found, whose Node is nil when the
+// final component does not exist.
+func (w Walk) Loc(ns *Namespace, p string) (Loc, error) {
 	root := strings.TrimSuffix("/"+clean(w.Root), "/")
 	start := root
 	if w.Start != "" {
@@ -481,7 +491,7 @@ func (w Walk) Path(ns *Namespace, p string) (string, error) {
 	}
 	if path.IsAbs(p) {
 		if o.beneath {
-			return "", &fs.PathError{Op: "resolve", Path: p, Err: ErrCrossDevice}
+			return Loc{}, &fs.PathError{Op: "resolve", Path: p, Err: ErrCrossDevice}
 		}
 		start = o.root
 	}
@@ -498,10 +508,11 @@ func (w Walk) Path(ns *Namespace, p string) (string, error) {
 		}
 		loc, err := ns.resolve(p, w.FollowLast, 0)
 		if err == nil {
-			return absPath(loc.Path), nil
+			loc.Path = absPath(loc.Path)
+			return loc, nil
 		}
 		if gp, err, ok := ns.walkMiss(p, w.FollowLast); ok {
-			return gp, err
+			return Loc{Path: gp}, err
 		}
 		keep = ns.genOf != nil && DefinitelyNotExist(err)
 	}
@@ -517,9 +528,9 @@ func (w Walk) Path(ns *Namespace, p string) (string, error) {
 		ns.store(&resolveEnt{key: resolveKey{p: p, followLast: w.FollowLast, walk: true}, gen: g, stamps: st.kept(), path: loc.Path, err: err})
 	}
 	if err != nil {
-		return "", err
+		return Loc{}, err
 	}
-	return loc.Path, nil
+	return loc, nil
 }
 
 func absPath(p string) string {
