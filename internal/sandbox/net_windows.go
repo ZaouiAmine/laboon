@@ -375,7 +375,7 @@ func (g *dguest) socket(family, typ, proto int) int64 {
 		if typ != lxSockRaw && typ != lxSockDgram {
 			return sErr(lxESOCKTNOSUPPORT)
 		}
-		if proto != 0 { // NETLINK_ROUTE only
+		if proto != 0 && proto != netlinkNetfilter { // NETLINK_ROUTE and NETLINK_NETFILTER
 			return sErr(lxEPROTONOSUPPORT)
 		}
 	case lxAFInet, lxAFInet6:

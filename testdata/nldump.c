@@ -53,8 +53,8 @@ int main(void) {
 	int good = (page < 8192 ? page : 8192) - SKB_OVERHEAD;
 	int s = socket(AF_NETLINK, SOCK_RAW, NETLINK_NETFILTER);
 	if (s < 0) {
-		printf("no NETLINK_NETFILTER: %d\nnldump fails=0\n", errno);
-		return 0;
+		printf("no NETLINK_NETFILTER: %d\n", errno);
+		return 1;
 	}
 	// One batch makes the tables.
 	int off = msg(0, NFNL_MSG_BATCH_BEGIN, 0, 1, AF_UNSPEC, NFNL_SUBSYS_NFTABLES, 0);

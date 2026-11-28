@@ -260,7 +260,11 @@ func (g *dguest) netlinkSend(s *dsock, iovs [][2]uint64, total int) int64 {
 	if e != 0 {
 		return sErr(e)
 	}
-	replies := s.nl.queue(g.nlReplies(req, g.ps.netns.Load()), uint32(g.tgid))
+	reply := g.nlReplies
+	if s.proto == netlinkNetfilter {
+		reply = g.nftReplies
+	}
+	replies := s.nl.queue(reply(req, s.netns), uint32(g.tgid))
 	n := s.n
 	n.mu.Lock()
 	defer n.mu.Unlock()
