@@ -41,6 +41,9 @@ func LayerFromDir(dir string) (*Layer, error) {
 // ApplyTo materializes the layer onto the host directory root: it writes the
 // layer's files, directories and symlinks and removes the paths its whiteouts
 // delete, so root accumulates the layers applied to it across build steps.
+// Every change goes through an os.Root of root, and a directory of the layer
+// replaces whatever else root holds at its name, as a layer applied by an OCI
+// runtime does, so no symlink in root is followed.
 func (l *Layer) ApplyTo(root string) error {
 	// root carries a sidecar of its own for the guest owners and modes the host
 	// files cannot hold (an unprivileged supervisor cannot chown; NTFS has no
@@ -50,6 +53,11 @@ func (l *Layer) ApplyTo(root string) error {
 		return err
 	}
 	dst.loadMeta()
+	r, err := os.OpenRoot(root)
+	if err != nil {
+		return err
+	}
+	defer r.Close()
 	links := map[uint64]string{} // layer inode -> first target materialized, to relink
 	err = filepath.WalkDir(l.dir, func(hp string, d os.DirEntry, err error) error {
 		if err != nil {
@@ -66,26 +74,33 @@ func (l *Layer) ApplyTo(root string) error {
 		case base == core.MetaFileName:
 			return nil // internal sidecar
 		case base == core.OpaqueMarker:
-			os.RemoveAll(filepath.Join(root, filepath.FromSlash(parent)))
+			r.RemoveAll(filepath.FromSlash(parent))
 			dst.removeOverride(parent)
 			return nil
 		case strings.HasPrefix(base, core.WhiteoutPrefix):
 			gone := path.Join(parent, base[len(core.WhiteoutPrefix):])
-			os.RemoveAll(filepath.Join(root, filepath.FromSlash(gone)))
+			r.RemoveAll(filepath.FromSlash(gone))
 			dst.removeOverride(gone)
 			return nil
 		}
-		target := filepath.Join(root, filepath.FromSlash(name))
+		target := filepath.FromSlash(name)
 		fi, err := d.Info()
 		if err != nil {
 			return err
 		}
+		// An opaque marker may have removed the parent after it was made.
+		if err := r.MkdirAll(filepath.FromSlash(parent), 0o755); err != nil {
+			return err
+		}
 		switch {
 		case d.IsDir():
-			if err := os.MkdirAll(target, fi.Mode().Perm()|0o700); err != nil {
+			if st, err := r.Lstat(target); err == nil && !st.IsDir() {
+				r.RemoveAll(target)
+			}
+			if err := r.MkdirAll(target, fi.Mode().Perm()|0o700); err != nil {
 				return err
 			}
-			if err := l.applyOverrideMode(target, name, true); err != nil {
+			if err := l.applyOverrideMode(r, target, name, true); err != nil {
 				return err
 			}
 		case fi.Mode()&os.ModeSymlink != 0:
@@ -103,8 +118,8 @@ func (l *Layer) ApplyTo(root string) error {
 			linked := false
 			if id, nlink, ok := fileIdent(hp, fi); ok && nlink > 1 {
 				if first, seen := links[id]; seen {
-					os.Remove(target)
-					if os.Link(first, target) == nil {
+					r.Remove(target)
+					if r.Link(first, target) == nil {
 						linked = true // mode follows the shared inode
 					}
 				} else {
@@ -116,18 +131,18 @@ func (l *Layer) ApplyTo(root string) error {
 				// open it, so it lands as a placeholder, as Special makes, whose kind
 				// the metadata carries.
 				if !linked {
-					os.Remove(target)
-					if err := os.WriteFile(target, nil, 0o600); err != nil {
+					r.Remove(target)
+					if err := r.WriteFile(target, nil, 0o600); err != nil {
 						return err
 					}
 				}
 				l.carrySpecial(dst, name, fi)
 				return nil
 			} else if !linked {
-				if err := copyFile(hp, target, fi.Mode().Perm()|0o600); err != nil {
+				if err := copyFileTo(r, hp, target, fi.Mode().Perm()|0o600); err != nil {
 					return err
 				}
-				if err := l.applyOverrideMode(target, name, false); err != nil {
+				if err := l.applyOverrideMode(r, target, name, false); err != nil {
 					return err
 				}
 			}
@@ -182,7 +197,7 @@ func (l *Layer) carrySpecial(dst *Layer, name string, fi os.FileInfo) {
 // applyOverrideMode restores a guest mode the host file could not carry (one
 // below the owner-rw floor, such as 0400) onto a materialized path, keeping the
 // owner bits the supervisor needs to read and traverse the result.
-func (l *Layer) applyOverrideMode(target, name string, dir bool) error {
+func (l *Layer) applyOverrideMode(r *os.Root, target, name string, dir bool) error {
 	l.mu.Lock()
 	o := l.over[clean(name)]
 	l.mu.Unlock()
@@ -195,7 +210,26 @@ func (l *Layer) applyOverrideMode(target, name string, dir bool) error {
 	} else {
 		perm |= 0o400
 	}
-	return os.Chmod(target, perm)
+	return r.Chmod(target, perm)
+}
+
+// copyFileTo copies the host file src to dst within r.
+func copyFileTo(r *os.Root, src, dst string, mode os.FileMode) error {
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	r.Remove(dst)
+	out, err := r.OpenFile(dst, os.O_CREATE|os.O_EXCL|os.O_WRONLY, mode)
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(out, in); err != nil {
+		out.Close()
+		return err
+	}
+	return out.Close()
 }
 
 func copyFile(src, dst string, mode os.FileMode) error {
