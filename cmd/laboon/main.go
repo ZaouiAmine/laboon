@@ -10,6 +10,7 @@ import (
 	"context"
 	"flag"
 	"fmt"
+	"net/netip"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -177,6 +178,11 @@ func main() {
 		laboon.WithCache(plans),
 		laboon.WithAllowDomains(splitList(*allowDomains)...),
 		laboon.WithAllowCIDRs(splitList(*allowCIDRs)...),
+	}
+	for _, c := range splitList(*allowCIDRs) {
+		if _, err := netip.ParsePrefix(c); err != nil {
+			fail(fmt.Errorf("bad -allow-cidrs value %q: %w", c, err))
+		}
 	}
 	for _, p := range splitList(*allowPorts) {
 		n, err := strconv.Atoi(p)
