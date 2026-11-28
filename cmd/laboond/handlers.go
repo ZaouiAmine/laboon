@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"regexp"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -47,16 +49,33 @@ func (d *daemon) containerCreate(w http.ResponseWriter, r *http.Request) {
 		apiError(w, http.StatusBadRequest, "no image")
 		return
 	}
+	name := strings.TrimPrefix(r.URL.Query().Get("name"), "/")
+	if name != "" && !validName.MatchString(name) {
+		apiError(w, http.StatusBadRequest, "invalid container name "+strconv.Quote(name))
+		return
+	}
 	c := newContainer(newID())
-	c.name = r.URL.Query().Get("name")
+	c.name = name
 	c.image, c.cmd, c.entry = b.Image, b.Cmd, b.Entrypoint
 	c.env, c.workdir, c.user, c.tty = b.Env, b.WorkingDir, b.User, b.Tty
 	d.mu.Lock()
+	for _, o := range d.conts {
+		if name != "" && o.name == name {
+			d.mu.Unlock()
+			apiError(w, http.StatusConflict, "the container name "+strconv.Quote("/"+name)+" is already in use")
+			return
+		}
+	}
 	d.conts[c.id] = c
 	d.mu.Unlock()
 	writeJSON(w, http.StatusCreated, map[string]any{"Id": c.id, "Warnings": []string{}})
 }
 
+// validName is the container name docker accepts.
+var validName = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]+$`)
+
+// lookup resolves a full id, then a name, then a unique id prefix, as docker
+// does; an ambiguous prefix names no container.
 func (d *daemon) lookup(r *http.Request) *container {
 	id := r.PathValue("id")
 	d.mu.Lock()
@@ -64,12 +83,22 @@ func (d *daemon) lookup(r *http.Request) *container {
 	if c := d.conts[id]; c != nil {
 		return c
 	}
-	for _, c := range d.conts { // accept a unique id prefix, as docker does
-		if strings.HasPrefix(c.id, id) || c.name == id || c.name == "/"+id {
+	name := strings.TrimPrefix(id, "/")
+	var match *container
+	n := 0
+	for _, c := range d.conts {
+		if c.name != "" && c.name == name {
 			return c
 		}
+		if strings.HasPrefix(c.id, id) {
+			match = c
+			n++
+		}
 	}
-	return nil
+	if n != 1 {
+		return nil
+	}
+	return match
 }
 
 func (d *daemon) containerStart(w http.ResponseWriter, r *http.Request) {
