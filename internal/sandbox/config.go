@@ -134,6 +134,13 @@ type Config struct {
 	// mapped address space together on Linux and macOS, its stubs' committed
 	// memory on Windows (the job's limit).
 	MaxBytes uint64
+	// MaxDisk caps what the guest keeps in the run's temporary storage, in
+	// bytes (0 = unlimited): the ephemeral upper layer (not a kept Upper), the
+	// private root of a run with none, and its tmpfs mounts, together. A file
+	// costs its size, a sparse one its full size, plus 4 KiB; any other object
+	// 4 KiB. A write or create past it fails with ENOSPC, as on a full tmpfs.
+	// memfd_create and O_TMPFILE files are not counted.
+	MaxDisk uint64
 	// Control, if set, receives a handle to the running guest: its host leader
 	// pid and a way to signal its init process (Control.Pid / Control.Signal),
 	// valid while the run is live.

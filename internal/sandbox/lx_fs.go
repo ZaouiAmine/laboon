@@ -45,6 +45,7 @@ type dfs struct {
 	workAbs   string          // private dir beside the upper layer for staging host objects
 	keepUpper bool            // upperAbs is the caller's, kept after the run
 	tmpDir    string          // the run's temp directory (newRunTmp)
+	quota     *hostfs.Quota   // Config.MaxDisk, nil for none (limitDisk)
 	feed      *stdinFeed      // the run's stdin, when it is a reader that is not a file
 	emptyOnce sync.Once
 	shmOnce   sync.Once

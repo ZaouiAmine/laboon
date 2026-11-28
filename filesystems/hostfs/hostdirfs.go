@@ -39,6 +39,7 @@ type HostDirFS struct {
 	making [64]sync.RWMutex
 	gens   *dirGens                 // set for an OwnedDir
 	rootN  atomic.Pointer[HostNode] // the root, once it is known to stay one object
+	quota  *Quota                   // what the tree may hold, nil for no cap (SetQuota)
 }
 
 // dirGens versions an owned tree's names: one counter per directory path hash,
@@ -293,15 +294,20 @@ func (f *HostDirFS) ReadDir(dir core.Node) ([]core.Dirent, error) {
 	return out, nil
 }
 
-func (f *HostDirFS) Create(dir core.Node, name string, spec core.CreateSpec) (core.Node, error) {
+func (f *HostDirFS) Create(dir core.Node, name string, spec core.CreateSpec) (n core.Node, err error) {
 	defer f.changed(dir.(*HostNode).p)
+	if q := f.quota; q != nil {
+		if err := q.create(); err != nil {
+			return nil, err
+		}
+		defer func() { q.created(n, err) }()
+	}
 	p := path.Join(dir.(*HostNode).p, name)
 	l := f.makingLock(p)
 	l.Lock()
 	defer l.Unlock()
 	hp := f.hp(p)
 	hm := uint32(core.HostMode(spec.Mode, spec.Kind == core.Dir)) // keep the host file owner-writable
-	var err error
 	switch spec.Kind {
 	case core.Dir:
 		err = f.h.hMkdir(hp, hm)
@@ -323,8 +329,7 @@ func (f *HostDirFS) Create(dir core.Node, name string, spec core.CreateSpec) (co
 	if err != nil {
 		return nil, err
 	}
-	n, err := f.node(p)
-	if err == nil {
+	if n, err = f.node(p); err == nil {
 		f.record(n.ID(), spec)
 	}
 	return n, err
@@ -365,12 +370,25 @@ func (f *HostDirFS) Link(dir core.Node, name string, target core.Node) (core.Nod
 
 func (f *HostDirFS) Remove(dir core.Node, name string, isDir bool) error {
 	defer f.changed(dir.(*HostNode).p)
-	return f.h.hUnlink(f.hp(path.Join(dir.(*HostNode).p, name)), isDir)
+	if f.quota == nil {
+		return f.h.hUnlink(f.hp(path.Join(dir.(*HostNode).p, name)), isDir)
+	}
+	id, last := f.unlinking(dir, name)
+	err := f.h.hUnlink(f.hp(path.Join(dir.(*HostNode).p, name)), isDir)
+	f.quota.unlinked(id, last, err)
+	return err
 }
 
 func (f *HostDirFS) Rename(fromDir core.Node, from string, toDir core.Node, to string) error {
 	defer f.changed(fromDir.(*HostNode).p, toDir.(*HostNode).p)
-	return f.h.hRename(f.hp(path.Join(fromDir.(*HostNode).p, from)), f.hp(path.Join(toDir.(*HostNode).p, to)), false)
+	if f.quota == nil {
+		return f.h.hRename(f.hp(path.Join(fromDir.(*HostNode).p, from)), f.hp(path.Join(toDir.(*HostNode).p, to)), false)
+	}
+	src, _ := f.unlinking(fromDir, from)
+	id, last := f.unlinking(toDir, to) // the object a rename over replaces
+	err := f.h.hRename(f.hp(path.Join(fromDir.(*HostNode).p, from)), f.hp(path.Join(toDir.(*HostNode).p, to)), false)
+	f.quota.unlinked(id, last && id != src && id != core.NodeID{}, err)
+	return err
 }
 
 func (f *HostDirFS) RenameExchange(fromDir core.Node, from string, toDir core.Node, to string) error {
@@ -544,7 +562,11 @@ func (n *HostNode) Open(flags int) (core.File, error) {
 	if err != nil {
 		return nil, err
 	}
-	return hostFile{File: f, meta: n.fs.meta, name: n.p}, nil
+	h := hostFile{File: f, meta: n.fs.meta, name: n.p, q: n.fs.quota}
+	if h.q != nil {
+		h.q.opened(h)
+	}
+	return h, nil
 }
 
 // hostFile is a host file opened through a Node, as a core.File. The descriptor
@@ -557,6 +579,7 @@ type hostFile struct {
 	*os.File
 	meta *core.MetaStore
 	name string
+	q    *Quota // the tree's Quota, nil for none
 }
 
 // Stat is the open handle's attributes in Linux terms, as a core.Info: an fstat
@@ -632,6 +655,19 @@ func (h hostFile) SetAttr(u core.AttrUpdate) error {
 // serves one that is not. The kernel offset it moves is laboon's alone: guest
 // reads and writes are positional.
 func (h hostFile) Append(p []byte) (int, int64, error) {
+	if h.q != nil {
+		var w int
+		var end int64
+		err := h.q.grow(h, func(size int64) (int64, int64) { return size + int64(len(p)), int64(len(p)) }, func(n int64) (err error) {
+			w, end, err = h.appendRaw(p[:n])
+			return err
+		})
+		return w, end, err
+	}
+	return h.appendRaw(p)
+}
+
+func (h hostFile) appendRaw(p []byte) (int, int64, error) {
 	if _, err := h.File.Seek(0, io.SeekEnd); err != nil {
 		return 0, 0, err
 	}
@@ -651,7 +687,11 @@ func (h hostFile) Dup() (core.File, error) {
 	if err != nil {
 		return nil, err
 	}
-	return hostFile{File: f, meta: h.meta, name: h.name}, nil
+	d := hostFile{File: f, meta: h.meta, name: h.name, q: h.q}
+	if d.q != nil {
+		d.q.opened(d)
+	}
+	return d, nil
 }
 
 // HostFd is the host descriptor behind h, borrowed: h keeps owning it and closes

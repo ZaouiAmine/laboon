@@ -136,6 +136,15 @@ func WithMaxMemory(bytes uint64) Option {
 	return func(o *options) { o.cfg.MaxBytes = bytes }
 }
 
+// WithMaxDisk caps what the guest keeps in the run's temporary storage, its
+// writable layer over the root and its tmpfs mounts together, in bytes (0,
+// the default, is unlimited). A file costs its size, a sparse one its full size,
+// plus 4 KiB; any other object 4 KiB. A write or create past it fails with
+// ENOSPC. memfd_create and O_TMPFILE files are not counted.
+func WithMaxDisk(bytes uint64) Option {
+	return func(o *options) { o.cfg.MaxDisk = bytes }
+}
+
 // WithNet enables networking: guest sockets are proxied to host sockets.
 // Without it the guest has loopback only, as Linux has with no network.
 func WithNet() Option {

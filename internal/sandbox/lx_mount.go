@@ -386,8 +386,26 @@ func (fs *dfs) tmpLayer() (hostfs.OwnedDir, error) {
 		return hostfs.OwnedDir{}, err
 	}
 	backing := hostfs.NewOwnedDir(dir)
+	backing.SetQuota(fs.quota)
 	backing.SetMeta(core.NewMetaStore()) // carry device-node kind/rdev the placeholder cannot
 	return backing, nil
+}
+
+// limitDisk puts the run's writable storage under a Quota of max bytes (0 =
+// none): the root's upper layer now, each tmpfs mount as it is made.
+func (fs *dfs) limitDisk(max uint64) {
+	if max == 0 {
+		return
+	}
+	fs.quota = hostfs.NewQuota(int64(min(max, 1<<63-1)))
+	for _, l := range []core.FileSystem{fs.upper, fs.rootFS} {
+		if h, ok := l.(interface {
+			RootDir() string
+			SetQuota(*hostfs.Quota)
+		}); ok && strings.HasPrefix(h.RootDir(), fs.tmpDir+string(filepath.Separator)) {
+			h.SetQuota(fs.quota) // the upper, or the run-private tree of a run with no root
+		}
+	}
 }
 
 // tmpfsFS is a tmpfs backed by a run-private host directory: volatile like the
