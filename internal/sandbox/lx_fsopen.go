@@ -280,7 +280,7 @@ func (g *dguest) openPath(dirfd int64, p string, how openHow) (fd int64) {
 			return fd // /proc, /sys, /dev (procfs_darwin.go)
 		}
 	}
-	if (creat || flags&lxOAccmod != lxORdonly) && g.readOnlyMount(gp) {
+	if (creat || flags&lxOAccmod != lxORdonly || flags&lxOTrunc != 0) && g.readOnlyMount(gp) {
 		return sErr(lxEROFS)
 	}
 	if de := g.dacOpen(gp, flags); de != 0 {
