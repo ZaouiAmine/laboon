@@ -6,8 +6,11 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strconv"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 	"unsafe"
@@ -22,31 +25,103 @@ import (
 // host call that uses it. So every call reaches its last component through
 // the parent directory, opened with openat2's RESOLVE_NO_SYMLINKS, and acts
 // on it without following: the kernel refuses a symlink anywhere on the way
-// instead of leaving the layer through it.
+// instead of leaving the layer through it. A path in the root is reached from
+// a descriptor of the root opened once, with RESOLVE_BENEATH as well, so the
+// kernel walks only the part of it below the root.
 
 // HostONonblock is the host open flag for a non-blocking open.
 const HostONonblock = unix.O_NONBLOCK
 
-type LinuxFS struct{ rootAbs string }
+type LinuxFS struct {
+	rootAbs string
+	mu      sync.Mutex
+	root    atomic.Pointer[rootDir]
+}
+
+// rootDir is the root opened O_PATH. The file owns the descriptor and closes it
+// once the backend is gone, so a call that uses fd keeps the backend alive.
+type rootDir struct {
+	f  *os.File
+	fd int
+}
 
 func NewHostFS(rootAbs, upperAbs, workAbs string) HostFS {
-	return newCachedFS(&LinuxFS{rootAbs}, rootAbs, upperAbs)
+	return newCachedFS(&LinuxFS{rootAbs: rootAbs}, rootAbs, upperAbs)
 }
 
 // NewRawHostFS is a host backend confined to root but without the overlay cache,
 // for a writable bind whose directory changes under us (the cache assumes an
 // immutable lower layer).
-func NewRawHostFS(root string) HostFS { return &LinuxFS{root} }
+func NewRawHostFS(root string) HostFS { return &LinuxFS{rootAbs: root} }
 
 // HostPath is the host path of resolved guest path gp under root.
 func HostPath(root, gp string) string { return joinClean(root, gp) }
 
-func (fs *LinuxFS) resolve() uint64 {
-	return unix.RESOLVE_NO_SYMLINKS
+// rootFd is the root's descriptor, opened on first use; false while the root
+// cannot be opened.
+func (fs *LinuxFS) rootFd() (int, bool) {
+	if r := fs.root.Load(); r != nil {
+		return r.fd, true
+	}
+	fs.mu.Lock()
+	defer fs.mu.Unlock()
+	if r := fs.root.Load(); r != nil {
+		return r.fd, true
+	}
+	fd, err := unix.Openat2(unix.AT_FDCWD, fs.rootAbs, &unix.OpenHow{Flags: unix.O_PATH | unix.O_DIRECTORY | unix.O_CLOEXEC, Resolve: unix.RESOLVE_NO_SYMLINKS})
+	if err != nil {
+		return 0, false
+	}
+	fs.root.Store(&rootDir{f: os.NewFile(uintptr(fd), fs.rootAbs), fd: fd})
+	return fd, true
+}
+
+func (fs *LinuxFS) rootHeld() bool {
+	if fs.rootAbs == "" {
+		return false
+	}
+	_, ok := fs.rootFd()
+	return ok
+}
+
+// beneath is where the kernel starts p's walk: the root's descriptor and p's
+// path below it ("" for the root itself) when p is in the root, else the
+// working directory and p as given.
+func (fs *LinuxFS) beneath(p string) (int, string, uint64) {
+	if rel, ok := relUnder(fs.rootAbs, p); ok {
+		if fd, ok := fs.rootFd(); ok {
+			return fd, rel, unix.RESOLVE_NO_SYMLINKS | unix.RESOLVE_BENEATH
+		}
+	}
+	return unix.AT_FDCWD, p, unix.RESOLVE_NO_SYMLINKS
+}
+
+// relUnder is p's path below root, when p is root or a clean path in it.
+func relUnder(root, p string) (string, bool) {
+	var rel string
+	switch {
+	case root == "" || len(p) < len(root) || p[:len(root)] != root:
+		return "", false
+	case root == "/":
+		rel = p[1:]
+	case len(p) == len(root):
+		return "", true
+	case p[len(root)] != '/':
+		return "", false
+	default:
+		rel = p[len(root)+1:]
+	}
+	return rel, cleanRel(rel)
 }
 
 func (fs *LinuxFS) open2(p string, flags int, perm uint32) (int, error) {
-	return unix.Openat2(unix.AT_FDCWD, p, &unix.OpenHow{Flags: uint64(flags | unix.O_CLOEXEC), Mode: uint64(perm), Resolve: fs.resolve()})
+	d, rel, res := fs.beneath(p)
+	if rel == "" && d != unix.AT_FDCWD {
+		rel = "."
+	}
+	fd, err := unix.Openat2(d, rel, &unix.OpenHow{Flags: uint64(flags | unix.O_CLOEXEC), Mode: uint64(perm), Resolve: res})
+	runtime.KeepAlive(fs)
+	return fd, err
 }
 
 func (fs *LinuxFS) hOpen(p string, flag int, perm os.FileMode) (*os.File, error) {
@@ -57,32 +132,42 @@ func (fs *LinuxFS) hOpen(p string, flag int, perm os.FileMode) (*os.File, error)
 	return os.NewFile(uintptr(fd), p), nil
 }
 
-// hParent opens p's parent directory for an *at call on its last component.
-func (fs *LinuxFS) hParent(p string) (int, string, error) {
-	fd, err := fs.open2(filepath.Dir(p), unix.O_PATH|unix.O_DIRECTORY, 0)
-	return fd, filepath.Base(p), err
-}
-
-// atParent runs call on p's parent directory and last component.
+// atParent runs call on p's parent directory and last component. A parent
+// that is the root is its held descriptor, with nothing to open.
 func (fs *LinuxFS) atParent(p string, call func(dir int, base string) error) error {
-	d, base, err := fs.hParent(p)
+	defer runtime.KeepAlive(fs)
+	d, rel, res := fs.beneath(filepath.Dir(p))
+	base := filepath.Base(p)
+	if rel == "" && d != unix.AT_FDCWD {
+		return call(d, base)
+	}
+	fd, err := unix.Openat2(d, rel, &unix.OpenHow{Flags: unix.O_PATH | unix.O_DIRECTORY | unix.O_CLOEXEC, Resolve: res})
 	if err != nil {
 		return err
 	}
-	defer unix.Close(d)
-	return call(d, base)
+	defer unix.Close(fd)
+	return call(fd, base)
 }
 
 func (fs *LinuxFS) hLstat(p string) (os.FileInfo, error) {
 	fi := &HostInfo{name: filepath.Base(p)}
-	err := fs.atParent(p, func(d int, base string) error {
-		return unix.Fstatat(d, base, (*unix.Stat_t)(unsafe.Pointer(&fi.st)), unix.AT_SYMLINK_NOFOLLOW)
-	})
+	var err error
+	if d, rel, _ := fs.beneath(p); rel == "" && d != unix.AT_FDCWD {
+		err = unix.Fstat(d, (*unix.Stat_t)(unsafe.Pointer(&fi.st)))
+		runtime.KeepAlive(fs)
+	} else {
+		err = fs.atParent(p, func(d int, base string) error {
+			return unix.Fstatat(d, base, (*unix.Stat_t)(unsafe.Pointer(&fi.st)), unix.AT_SYMLINK_NOFOLLOW)
+		})
+	}
 	if err != nil {
 		return nil, &os.PathError{Op: "lstat", Path: p, Err: err}
 	}
 	return fi, nil
 }
+
+// hLstatBeneath is hLstat, which refuses a symlink anywhere on the path.
+func (fs *LinuxFS) hLstatBeneath(p string) (os.FileInfo, error) { return fs.hLstat(p) }
 
 func (fs *LinuxFS) hReadlink(p string) (string, error) {
 	var s string
