@@ -169,33 +169,53 @@ func (g *dguest) munmap(addr, length uint64) int64 {
 	if g.isReserved(addr, length) {
 		return sErr(lxEINVAL)
 	}
-	g.untrack(addr, length)
+	// A detached musl thread's last acts are unmapping its own stack and
+	// exiting (__unmapself): the stack goes once the thread is gone, and
+	// counts against the memory cap until then. The sp it is judged by is the
+	// guest's to set, so a thread that unmaps another range this way and
+	// lives on gets the earlier one unmapped now.
+	own := g.onOwnStack(addr, length)
+	if own {
+		g.unmapOwnStackLocked(g.hostUnmap)
+	}
+	gone := g.untrack(addr, length)
 	g.mp.removeShMap(addr, addr+alignUp(length), g.dfs) // release any shared backing this unmaps
 	g.dropFileCode(addr, length)
 	g.parkSpecial(addr, addr+alignUp(length))
-	if g.onOwnStack(addr, length) {
-		// A detached musl thread's last acts are unmapping its own stack and
-		// exiting (__unmapself): the stack goes once the thread is gone.
+	if own {
+		g.addMem(int64(gone))
 		g.mp.ownStack[g.pid] = run{lo: addr, hi: addr + length}
+		g.mp.ownMem[g.pid] = int64(gone)
 		return 0
 	}
 	return g.host(unix.SYS_MUNMAP, addr, length)
 }
 
+func (g *dguest) hostUnmap(a, n uint64) { g.host(unix.SYS_MUNMAP, a, n) }
+
 // unmapOwnStack unmaps the stack a thread unmapped while it ran on it, now
 // that the thread is gone, except what the guest has mapped there since.
 func (g *dguest) unmapOwnStack() {
-	g.unmapOwnStackWith(func(a, n uint64) { g.host(unix.SYS_MUNMAP, a, n) })
+	g.unmapOwnStackWith(g.hostUnmap)
 }
 
 func (g *dguest) unmapOwnStackWith(unmap func(a, n uint64)) {
 	g.mp.mu.Lock()
 	defer g.mp.mu.Unlock()
+	g.unmapOwnStackLocked(unmap)
+}
+
+// unmapOwnStackLocked is unmapOwnStackWith with g.mp.mu held.
+func (g *dguest) unmapOwnStackLocked(unmap func(a, n uint64)) {
 	r, ok := g.mp.ownStack[g.pid]
 	if !ok {
 		return
 	}
 	delete(g.mp.ownStack, g.pid)
+	if n, ok := g.mp.ownMem[g.pid]; ok {
+		g.addMem(-n)
+		delete(g.mp.ownMem, g.pid)
+	}
 	var taken []run
 	for _, v := range g.mp.vm.r {
 		if v.lo < r.hi && v.hi > r.lo {
