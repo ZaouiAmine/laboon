@@ -102,7 +102,26 @@ func (l *Layer) ov(p string) *core.Override {
 // --- building a layer ---------------------------------------------------------
 
 func (l *Layer) mkparent(p string) error {
-	return os.MkdirAll(filepath.Dir(l.host(p)), 0o755)
+	return l.at(path.Dir(clean(p)), func(r *os.Root, name string) error {
+		if name == "." {
+			return nil
+		}
+		return r.MkdirAll(name, 0o755)
+	})
+}
+
+// at runs op on the layer path p through an os.Root of the layer's directory,
+// so a symlink in the layer cannot carry the call outside it.
+func (l *Layer) at(p string, op func(r *os.Root, name string) error) error {
+	r, err := os.OpenRoot(l.dir)
+	if err != nil {
+		return err
+	}
+	defer r.Close()
+	if p = clean(p); p == "" {
+		p = "."
+	}
+	return op(r, filepath.FromSlash(p))
 }
 
 // Mkdir creates a directory at p.
@@ -142,19 +161,21 @@ func (l *Layer) Symlink(p, target string, mode uint32) error {
 // symlinkLocked makes p a symlink to target: a host symlink, or where the host
 // has none a placeholder file holding the target, typed in the override map.
 func (l *Layer) symlinkLocked(p, target string) error {
-	os.Remove(l.host(p))
-	if hostSymlinks {
-		if o := l.over[clean(p)]; o != nil {
-			o.Special, o.Kind, o.Rdev = false, 0, 0
-			l.gc(p)
+	return l.at(p, func(r *os.Root, name string) error {
+		r.Remove(name)
+		if hostSymlinks {
+			if o := l.over[clean(p)]; o != nil {
+				o.Special, o.Kind, o.Rdev = false, 0, 0
+				l.gc(p)
+			}
+			return r.Symlink(target, name)
 		}
-		return os.Symlink(target, l.host(p))
-	}
-	if err := os.WriteFile(l.host(p), []byte(target), 0o600); err != nil {
-		return err
-	}
-	l.markSymlinkLocked(p)
-	return nil
+		if err := r.WriteFile(name, []byte(target), 0o600); err != nil {
+			return err
+		}
+		l.markSymlinkLocked(p)
+		return nil
+	})
 }
 
 // isSymlink reports whether the placeholder at p is a symlink.
@@ -194,10 +215,13 @@ func (l *Layer) Special(p string, k core.Kind, rdev uint64, mode uint32) error {
 	if err := l.mkparent(p); err != nil {
 		return err
 	}
-	if fi, err := os.Lstat(l.host(p)); err != nil || fi.Mode().IsRegular() {
-		if err := os.WriteFile(l.host(p), nil, 0o600); err != nil {
-			return err
+	if err := l.at(p, func(r *os.Root, name string) error {
+		if fi, err := r.Lstat(name); err == nil && !fi.Mode().IsRegular() {
+			return nil
 		}
+		return r.WriteFile(name, nil, 0o600)
+	}); err != nil {
+		return err
 	}
 	o := l.ov(p)
 	o.Special, o.Kind, o.Rdev, o.Mode, o.HasMode = true, k, rdev, mode&0o7777, true
@@ -272,7 +296,13 @@ func (l *Layer) SetOpaque(p string) error {
 func (l *Layer) SetMode(p string, mode uint32) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	l.recordMode(p, mode, isDirHost(l.host(p)))
+	dir := false
+	l.at(p, func(r *os.Root, name string) error {
+		fi, err := r.Lstat(name)
+		dir = err == nil && fi.IsDir()
+		return err
+	})
+	l.recordMode(p, mode, dir)
 	return nil
 }
 
@@ -281,7 +311,7 @@ func (l *Layer) SetMode(p string, mode uint32) error {
 // stale override. The caller holds l.mu.
 func (l *Layer) recordMode(p string, mode uint32, dir bool) {
 	hm := core.HostMode(mode, dir)
-	os.Chmod(l.host(p), hm)
+	l.at(p, func(r *os.Root, name string) error { return r.Chmod(name, hm) })
 	p = clean(p)
 	if hostModes && uint32(hm)&0o7777 == mode&0o7777 {
 		if o := l.over[p]; o != nil {
@@ -491,9 +521,4 @@ func kindOf(e os.DirEntry) core.Kind {
 		return core.Symlink
 	}
 	return core.Reg
-}
-
-func isDirHost(hp string) bool {
-	fi, err := os.Lstat(hp)
-	return err == nil && fi.IsDir()
 }

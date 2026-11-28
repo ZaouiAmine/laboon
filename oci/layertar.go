@@ -114,6 +114,7 @@ func ReadTar(r io.Reader, dir string) (*hostfs.Layer, error) {
 	}
 	var metas []meta
 	links := map[string]string{} // symlinks made after extraction, by name
+	live := map[string]int{}     // name -> its entry in metas; a later entry replaces it
 	tr := tar.NewReader(r)
 	for {
 		hdr, err := tr.Next()
@@ -127,6 +128,14 @@ func ReadTar(r io.Reader, dir string) (*hostfs.Layer, error) {
 		name, ok := clean(hdr.Name)
 		if !ok {
 			continue
+		}
+		// A later entry replaces an earlier one of the same name: drop the
+		// earlier's metadata, or a symlink it made would redirect this one's
+		// mode or special node to wherever the symlink points.
+		if i, ok := live[name]; ok {
+			metas[i].name = ""
+			delete(links, name)
+			delete(live, name)
 		}
 		if parent := path.Dir(name); parent != "." {
 			root.MkdirAll(parent, 0o755)
@@ -192,6 +201,7 @@ func ReadTar(r io.Reader, dir string) (*hostfs.Layer, error) {
 			m.setmod = true
 		}
 		if !strings.HasPrefix(path.Base(name), whPrefix) {
+			live[name] = len(metas)
 			metas = append(metas, m)
 		}
 	}
@@ -204,6 +214,9 @@ func ReadTar(r io.Reader, dir string) (*hostfs.Layer, error) {
 		return nil, err
 	}
 	for _, m := range metas {
+		if m.name == "" {
+			continue // replaced by a later entry
+		}
 		switch {
 		case m.link != "":
 			if err := l.Symlink(m.name, m.link, 0o777); err != nil {
