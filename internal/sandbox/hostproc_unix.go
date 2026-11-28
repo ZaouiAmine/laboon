@@ -27,6 +27,7 @@ func (sr *sigRun) hostStop(p *sigProc) {
 	if pid := sr.ospid(p); pid > 0 {
 		sr.codeStop(p)
 		unix.Kill(pid, unix.SIGSTOP)
+		osStopped(pid)
 	}
 }
 
