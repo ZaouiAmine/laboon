@@ -44,7 +44,7 @@ const lcFault = 0x4c430022
 // in the stub; the loop serves the rest and the control messages: faults,
 // clone and fork, execve, thread and process exit, default actions.
 func serveGuest(dg *dguest) (code int, err error) {
-	defer dg.dfs.contain(&err)
+	defer dg.dfs.contain(&err, dg.cfg.Trace)
 	ch := dg.ch
 	finishIO, err := ch.startIO()
 	if err != nil {
