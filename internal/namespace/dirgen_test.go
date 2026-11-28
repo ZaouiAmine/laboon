@@ -130,3 +130,28 @@ func TestResolveCacheGlobalGen(t *testing.T) {
 	}
 	mustLoc(t, ns, "/b/new", true)
 }
+
+// stepwiseFS is a root that can never look a path up in one step.
+type stepwiseFS struct{ *countFS }
+
+func (stepwiseFS) LookupPath(Node, string) (Node, error) { return nil, ErrStepwise }
+
+// TestStepwiseStampsOnce checks a walk whose one-step lookup gave way to a
+// component-at-a-time one stamps each directory it looked in once.
+func TestStepwiseStampsOnce(t *testing.T) {
+	_, c, _ := cacheTree(t, map[string]string{"a/b/c/f": "f"})
+	ns := NewNamespace(stepwiseFS{c})
+	mustLoc(t, ns, "/a/b/c/f", true)
+	for _, e := range ns.cache.m {
+		seen := map[string]bool{}
+		for _, s := range e.stamps {
+			if seen[s.dir] {
+				t.Fatalf("%s: %q stamped twice in %+v", e.key.p, s.dir, e.stamps)
+			}
+			seen[s.dir] = true
+		}
+	}
+	if len(ns.cache.m) == 0 {
+		t.Fatal("the walk was not cached")
+	}
+}

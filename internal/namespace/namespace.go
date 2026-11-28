@@ -715,6 +715,7 @@ func (ns *Namespace) lookupRest(p string, parts []string, i, last, off int, cur 
 		}
 	}
 	full := cur.Path + "/" + rest
+	took := len(st.stamps)
 	if st.track {
 		st.lookIn(cur.Path)
 		for j := len(cur.Path) + 1; j < len(full); j++ {
@@ -731,6 +732,7 @@ func (ns *Namespace) lookupRest(p string, parts []string, i, last, off int, cur 
 		}
 		return Loc{FS: cur.FS, Node: n, Path: full}, nil, true
 	case errors.Is(err, ErrStepwise):
+		st.stamps = st.stamps[:took] // the stepwise walk takes its own
 		return Loc{}, nil, false
 	case o != nil && o.missingOK && errors.Is(err, fs.ErrNotExist):
 		return Loc{FS: cur.FS, Path: full}, nil, true
