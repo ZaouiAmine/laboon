@@ -47,31 +47,28 @@ func (g *dguest) dacFile(c *dacCred, fi os.FileInfo, want int) bool {
 // dacCheck checks want on an existing guest path. A missing path passes:
 // the caller's own lookup reports it.
 func (g *dguest) dacCheck(gp string, want int) lxErrno {
-	c, ok := g.fsCred()
-	if !ok {
+	if _, ok := g.fsCred(); !ok {
 		return 0
 	}
 	fi, e := g.lstatGuest(gp)
-	if e != 0 || g.dacFile(&c, fi, want) {
+	if e != 0 {
+		return 0
+	}
+	return g.dacInfo(fi, want)
+}
+
+// dacInfo checks want on a file whose attributes fi the caller looked up.
+func (g *dguest) dacInfo(fi os.FileInfo, want int) lxErrno {
+	c, ok := g.fsCred()
+	if !ok || g.dacFile(&c, fi, want) {
 		return 0
 	}
 	return lxEACCES
 }
 
-// dacOpen checks an open of gp with Linux open flags.
-func (g *dguest) dacOpen(gp string, flags int64) lxErrno {
+// dacOpen checks an open with Linux open flags of the existing file fi.
+func (g *dguest) dacOpen(fi os.FileInfo, flags int64) lxErrno {
 	const oPath = 0x200000
-	c, ok := g.fsCred()
-	if !ok {
-		return 0
-	}
-	fi, le := g.lstatGuest(gp)
-	if le != 0 {
-		if le == lxENOENT && flags&lxOCreat != 0 {
-			return g.dacCheck(path.Dir(gp), mayWrite|mayExec)
-		}
-		return 0
-	}
 	if flags&oPath != 0 {
 		return 0
 	}
@@ -87,10 +84,7 @@ func (g *dguest) dacOpen(gp string, flags int64) lxErrno {
 	if flags&lxOTrunc != 0 {
 		want |= mayWrite
 	}
-	if !g.dacFile(&c, fi, want) {
-		return lxEACCES
-	}
-	return 0
+	return g.dacInfo(fi, want)
 }
 
 // dacCreate checks that gp may be created in its directory.

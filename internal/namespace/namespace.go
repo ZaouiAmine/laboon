@@ -291,9 +291,29 @@ func (ns *Namespace) Resolve(p string, followLast bool) (Loc, error) {
 // then (if a policy is set) consults it with the fully-resolved path, so the
 // check sees the real target, not the symlink or "." / ".." the caller passed.
 func (ns *Namespace) ResolveOp(op, p string, followLast bool) (Loc, error) {
+	return ns.resolveOp(op, p, followLast, false)
+}
+
+// ErrStale is ResolveExact's answer for a path that no longer names what it
+// named when it was walked.
+var ErrStale = errors.New("vfs: path changed since it was resolved")
+
+// ResolveExact is Resolve for p, a symlink-free path Walk.Path returned: it
+// fails with ErrStale where the walk leaves p, because a component on it was
+// swapped for a symlink since. The caller then walks its path again, and acts
+// on the Loc returned rather than on p, so a check and the operation it
+// guards see one object.
+func (ns *Namespace) ResolveExact(p string, followLast bool) (Loc, error) {
+	return ns.resolveOp("", p, followLast, true)
+}
+
+func (ns *Namespace) resolveOp(op, p string, followLast, exact bool) (Loc, error) {
 	loc, err := ns.resolve(p, followLast, 0)
 	if err != nil {
 		return Loc{}, err
+	}
+	if exact && loc.Path != strings.TrimSuffix("/"+clean(p), "/") {
+		return Loc{}, &fs.PathError{Op: "resolve", Path: p, Err: ErrStale}
 	}
 	if ns.policy != nil {
 		redirect, err := ns.policy(op, loc.Path)

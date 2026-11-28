@@ -2660,3 +2660,33 @@ func put64(b []byte, v uint64) {
 	put32(b, uint32(v))
 	put32(b[4:], uint32(v>>32))
 }
+
+// lstatLoc is lstatGuest for a path about to be acted on: it resolves gp once
+// and returns the node with its attributes, so the caller's checks and its
+// operation act on one object. stale reports that gp has changed since it was
+// walked (namespace.ErrStale), and the caller walks its path again.
+func (g *dguest) lstatLoc(gp string, followLast bool) (loc namespace.Loc, fi os.FileInfo, e lxErrno, stale bool) {
+	loc, fi, e, stale = g.lstatLocNode(gp, followLast)
+	if !stale && g.ov.mk.await(gp) {
+		return g.lstatLocNode(gp, followLast)
+	}
+	return loc, fi, e, stale
+}
+
+func (g *dguest) lstatLocNode(gp string, followLast bool) (namespace.Loc, os.FileInfo, lxErrno, bool) {
+	loc, err := g.vns().ResolveExact(gp, followLast)
+	if errors.Is(err, namespace.ErrStale) {
+		return loc, nil, 0, true
+	}
+	if fi, e, ok := g.ttyLstat(gp); ok {
+		return loc, fi, e, false
+	}
+	if err != nil {
+		return loc, nil, osErrno(err), false
+	}
+	a, err := loc.Node.Stat()
+	if err != nil {
+		return loc, nil, osErrno(err), false
+	}
+	return loc, core.FileInfo(path.Base(gp), a, loc.Node.ID()), 0, false
+}

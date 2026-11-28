@@ -31,9 +31,9 @@ func (n *dnet) fifo(id core.NodeID) *pipeObj {
 // non-blocking), a blocking read-only open for a writer. A signal ends either
 // wait. The description keeps a handle on the node for fstat.
 func (g *dguest) openFifo(gp string, flags int64) int64 {
-	loc, err := g.vns().Resolve(gp, false)
-	if err != nil {
-		return sErr(osErrno(err))
+	loc, le := g.resolveExact(gp, false)
+	if le != 0 {
+		return sErr(le)
 	}
 	nf, err := loc.Node.Open(os.O_RDONLY)
 	if err != nil {

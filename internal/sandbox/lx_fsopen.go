@@ -173,7 +173,12 @@ func init() {
 type openHow struct {
 	flags, mode, resolve uint64
 	raced                bool // a create lost to another process's: open what it made
+	rewalks              int  // walks of the path redone because it changed under the open
 }
+
+// maxRewalks bounds how often an open walks its path again because it kept
+// changing under it, as openat2 gives up on a lookup that keeps racing.
+const maxRewalks = 16
 
 func (g *dguest) openat(dirfd int64, pathAddr uint64, flags, mode int64) int64 {
 	p, err := g.readCStr(pathAddr)
@@ -280,16 +285,40 @@ func (g *dguest) openPath(dirfd int64, p string, how openHow) (fd int64) {
 			return fd // /proc, /sys, /dev (procfs_darwin.go)
 		}
 	}
-	if (creat || flags&lxOAccmod != lxORdonly) && g.readOnlyMount(gp) {
-		return sErr(lxEROFS)
+	// Resolve gp once: the read-only and permission checks and the open all act
+	// on this node, never on a new walk of gp that a swapped component could
+	// send elsewhere.
+	rewalk := func() int64 {
+		if how.rewalks++; how.rewalks > maxRewalks {
+			return sErr(lxEAGAIN)
+		}
+		return g.openPath(dirfd, p, how)
 	}
-	if de := g.dacOpen(gp, flags); de != 0 {
-		return sErr(de)
+	loc, fi, se, stale := g.lstatLoc(gp, false)
+	if stale {
+		return rewalk()
 	}
-	fi, se := g.lstatGuest(gp)
+	if se == 0 {
+		if (creat || flags&lxOAccmod != lxORdonly) && core.IsReadOnly(loc.FS) {
+			return sErr(lxEROFS)
+		}
+		if de := g.dacOpen(fi, flags); de != 0 {
+			return sErr(de)
+		}
+	}
 	if se != 0 {
 		if se != lxENOENT || !creat {
 			return sErr(se)
+		}
+		ploc, pfi, pe, stale := g.lstatLoc(path.Dir(gp), true)
+		if stale {
+			return rewalk()
+		}
+		if pe != 0 {
+			return sErr(pe)
+		}
+		if de := g.dacInfo(pfi, mayWrite|mayExec); de != 0 {
+			return sErr(de)
 		}
 		if slash {
 			return sErr(lxEISDIR)
@@ -297,7 +326,7 @@ func (g *dguest) openPath(dirfd int64, p string, how openHow) (fd int64) {
 		if flags&lxODirectory != 0 {
 			return sErr(lxEINVAL)
 		}
-		fd := g.createFile(gp, flags, int64(how.mode))
+		fd := g.createFile(ploc, gp, flags, int64(how.mode))
 		if fd == sErr(lxEEXIST) && !excl && !how.raced {
 			// Another process made it since the lookup: O_CREAT without
 			// O_EXCL opens what is there, as on Linux.
@@ -325,7 +354,7 @@ func (g *dguest) openPath(dirfd int64, p string, how openHow) (fd int64) {
 			// Pin the object so the descriptor survives its name being removed
 			// and can be re-opened for exec (fexecve) or stat, as Linux O_PATH
 			// does. A pseudo/synthetic node has no host file and stays path-based.
-			if loc, err := g.vns().Resolve(gp, false); err == nil {
+			if loc.Node != nil {
 				d.roMount = core.IsReadOnly(loc.FS)
 				if d.pathFD = pinPathFD(loc.Node); d.pathFD == nil {
 					d.pinned = g.pinOpen(gp, loc.Node)
@@ -345,10 +374,6 @@ func (g *dguest) openPath(dirfd int64, p string, how openHow) (fd int64) {
 	if isDir {
 		if wr || creat {
 			return sErr(lxEISDIR)
-		}
-		loc, err := g.vns().Resolve(gp, false)
-		if err != nil {
-			return sErr(osErrno(err))
 		}
 		f, mem, e := g.openDir(loc, gp)
 		if e != 0 {
@@ -377,7 +402,7 @@ func (g *dguest) openPath(dirfd int64, p string, how openHow) (fd int64) {
 		// A device node the guest made with mknod (a container runtime fills the
 		// container's /dev): the backend holds a placeholder, so open the host
 		// device its number maps to, as the synthetic /dev nodes do.
-		return g.openVirtualDev(gp, flags)
+		return g.openVirtualDev(loc, gp, flags)
 	}
 	if !fi.Mode().IsRegular() {
 		// Other specials (devices, sockets) are opened in place through the
@@ -386,10 +411,6 @@ func (g *dguest) openPath(dirfd int64, p string, how openHow) (fd int64) {
 		hf := goOpenFlags(flags) &^ (os.O_CREATE | os.O_EXCL | os.O_TRUNC)
 		if flags&lxONonblock != 0 {
 			hf |= hostfs.HostONonblock
-		}
-		loc, err := g.vns().Resolve(gp, false)
-		if err != nil {
-			return sErr(osErrno(err))
 		}
 		nf, err := loc.Node.Open(hf)
 		if err != nil {
@@ -400,10 +421,6 @@ func (g *dguest) openPath(dirfd int64, p string, how openHow) (fd int64) {
 	if wr || flags&lxOTrunc != 0 {
 		// A writable open copies the file up and opens the top copy, in the
 		// backend (ovNode.Open on a write flag copies up first).
-		loc, err := g.vns().Resolve(gp, true)
-		if err != nil {
-			return sErr(osErrno(err))
-		}
 		nf, err := loc.Node.Open(goOpenFlags(flags) &^ (os.O_CREATE | os.O_EXCL))
 		if err != nil {
 			return sErr(osErrno(err))
@@ -420,10 +437,6 @@ func (g *dguest) openPath(dirfd int64, p string, how openHow) (fd int64) {
 	// A read-only open of a regular file (dirs, fifos, devices and writable opens
 	// are handled above). A host backend returns an *os.File; an in-memory backend
 	// (tmpfs, WithMount) returns a core.File served through the vfs interface.
-	loc, err := g.vns().Resolve(gp, false)
-	if err != nil {
-		return sErr(osErrno(err))
-	}
 	nf, err := loc.Node.Open(goOpenFlags(flags) &^ (os.O_CREATE | os.O_EXCL | os.O_TRUNC))
 	if err != nil {
 		return sErr(osErrno(err))
@@ -433,18 +446,7 @@ func (g *dguest) openPath(dirfd int64, p string, how openHow) (fd int64) {
 
 // openVirtualDev opens a mknod'd char device by mapping its device number to
 // the matching host device, the same set the synthetic /dev nodes expose.
-// readOnlyMount reports whether gp resolves into a read-only bind mount, so a
-// write-mode open there is refused with EROFS.
-func (g *dguest) readOnlyMount(gp string) bool {
-	loc, err := g.vns().Resolve(gp, false)
-	return err == nil && core.IsReadOnly(loc.FS)
-}
-
-func (g *dguest) openVirtualDev(gp string, flags int64) int64 {
-	loc, err := g.vns().Resolve(gp, false)
-	if err != nil {
-		return sErr(osErrno(err))
-	}
+func (g *dguest) openVirtualDev(loc namespace.Loc, gp string, flags int64) int64 {
 	a, err := loc.Node.Stat()
 	if err != nil {
 		return sErr(osErrno(err))
@@ -549,15 +551,12 @@ func hostDevByRdev(rdev uint64) (host string, full, ok bool) {
 	return "", false, false
 }
 
-// createFile creates gp (which does not exist) in the upper layer.
-func (g *dguest) createFile(gp string, flags, mode int64) int64 {
+// createFile creates gp (which does not exist) in its directory ploc, in the
+// upper layer.
+func (g *dguest) createFile(ploc namespace.Loc, gp string, flags, mode int64) int64 {
 	perm := g.createPerm(mode)
 	// Create the empty file in the backend (copy-up of parents, mode floor and
 	// sub-floor override all there), then open it for the fd.
-	ploc, err := g.vns().Resolve(path.Dir(gp), true)
-	if err != nil {
-		return sErr(osErrno(err))
-	}
 	c, err := g.create(ploc, gp, core.CreateSpec{Kind: core.Reg, Mode: perm})
 	if err != nil {
 		return sErr(osErrno(err))
