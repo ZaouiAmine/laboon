@@ -606,13 +606,17 @@ func (pr *ptraceRun) stop(g *dguest, t *tracee, sig, event int, msg uint64, op u
 	}
 	if !t.attached {
 		// Let go while its process is stopped by job control, it goes back to
-		// that stop before it runs on, as Linux's __ptrace_unlink.
+		// that stop before it runs on, as Linux's __ptrace_unlink. The job
+		// lock orders the check and the stop with a SIGCONT, which would
+		// otherwise come between them and leave the thread stopped for good.
 		pr.fs.mu.Unlock()
 		sr := g.sigs()
-		if _, stopped := sr.jobStop(g.tgid); stopped {
-			if p, st := sr.proc(g.tgid), sr.thread(g.pid); p != nil && st != nil {
+		if p, st := sr.proc(g.tgid), sr.thread(g.pid); p != nil && st != nil {
+			p.job.Lock()
+			if _, stopped := sr.jobStop(g.tgid); stopped {
 				sr.hostStopThread(p, st)
 			}
+			p.job.Unlock()
 		}
 		pr.fs.mu.Lock()
 	}
