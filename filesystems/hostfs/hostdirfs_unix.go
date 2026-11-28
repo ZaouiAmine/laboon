@@ -14,7 +14,7 @@ func (c *CachedFS) hBindSock(p string, bind func(addr string) error) error {
 	if !ok {
 		return core.ErrSocketUnsupported
 	}
-	defer c.Changed()
+	defer c.made(p)
 	return s.hBindSock(p, bind)
 }
 

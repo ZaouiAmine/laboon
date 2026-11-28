@@ -13,11 +13,13 @@ import (
 // CachedFS remembers lookups so a path walk costs no host calls once its
 // components have been seen. The lower layer is read-only, so its lstat and
 // readlink answers hold for the whole run. The upper layer changes only through
-// the supervisor; the paths found missing there are remembered until the next
-// change to it, and a path below a missing directory is missing too, and so is
-// what a lookup reads of a path found there (its kind and inode, which only a
-// change to the layer's names alters). Without a root, guest paths are host
-// paths anyone may change, and nothing is cached.
+// the supervisor; the paths found missing there are remembered until a change
+// makes one of them, and a path below a missing directory is missing too, and
+// so is what a lookup reads of a path found there (its kind and inode) until a
+// change removes or replaces it. A change the cache cannot place (a rename of a
+// directory, a write to the layer from outside it) forgets the whole upper
+// layer. Without a root, guest paths are host paths anyone may change, and
+// nothing is cached.
 type CachedFS struct {
 	HostFS
 	lower, upper string   // layer roots with a trailing separator, "" if none
@@ -26,14 +28,9 @@ type CachedFS struct {
 	mu     sync.Mutex
 	stats  map[string]lstatResult
 	links  map[string]linkResult
-	absent map[string]bool     // upper paths that did not exist
-	ids    map[string]idResult // upper paths found, for a lookup
-	gen    uint64              // upper layer changes; a lookup older than one is not kept
-}
-
-type idResult struct {
-	fi  os.FileInfo
-	gen uint64
+	absent map[string]bool        // upper paths that did not exist
+	ids    map[string]os.FileInfo // upper paths found, for a lookup
+	gen    uint64                 // upper layer changes; a lookup that raced one is not kept
 }
 
 type lstatResult struct {
@@ -155,20 +152,20 @@ func (c *CachedFS) hLstatID(p string) (os.FileInfo, error) {
 		return c.hLstat(p)
 	}
 	c.mu.Lock()
-	r, ok := c.ids[p]
+	fi, ok := c.ids[p]
 	gen := c.gen
 	c.mu.Unlock()
-	if ok && r.gen == gen {
-		return r.fi, nil
+	if ok {
+		return fi, nil
 	}
 	fi, err := c.hLstat(p)
 	if err == nil {
 		c.mu.Lock()
 		if c.gen == gen {
 			if c.ids == nil || len(c.ids) >= cacheMax {
-				c.ids = map[string]idResult{}
+				c.ids = map[string]os.FileInfo{}
 			}
-			c.ids[p] = idResult{fi, gen}
+			c.ids[p] = fi
 		}
 		c.mu.Unlock()
 	}
@@ -208,63 +205,100 @@ func (c *CachedFS) hReadlink(p string) (string, error) {
 	return t, err
 }
 
-// changed forgets the upper layer's missing paths once a change to it is
-// done: something may exist there now.
+// Changed forgets all the upper layer's missing paths and found identities
+// once a change to it is done that the cache cannot place.
 func (c *CachedFS) Changed() {
 	c.mu.Lock()
 	c.gen++
 	clear(c.absent)
+	clear(c.ids)
+	c.mu.Unlock()
+}
+
+// made forgets that p was missing, once a change that may have made it is
+// done; what is below it, missing before, still is.
+func (c *CachedFS) made(p string) {
+	c.mu.Lock()
+	c.gen++
+	delete(c.absent, p)
+	c.mu.Unlock()
+}
+
+// gone forgets the identity found at p, once a change that removed it is done.
+func (c *CachedFS) gone(p string) {
+	c.mu.Lock()
+	c.gen++
+	delete(c.ids, p)
 	c.mu.Unlock()
 }
 
 func (c *CachedFS) hOpen(p string, flag int, perm os.FileMode) (*os.File, error) {
 	if flag&os.O_CREATE != 0 {
-		defer c.Changed()
+		defer c.made(p)
 	}
 	return c.HostFS.hOpen(p, flag, perm)
 }
 
 func (c *CachedFS) hMkdir(p string, perm uint32) error {
-	defer c.Changed()
+	defer c.made(p)
 	return c.HostFS.hMkdir(p, perm)
 }
 
 func (c *CachedFS) hSymlink(target, p string) error {
-	defer c.Changed()
+	defer c.made(p)
 	return c.HostFS.hSymlink(target, p)
 }
 
 func (c *CachedFS) hMkfifo(p string, perm uint32) error {
-	defer c.Changed()
+	defer c.made(p)
 	return c.HostFS.hMkfifo(p, perm)
 }
 
 func (c *CachedFS) hMksock(p string, perm uint32) error {
-	defer c.Changed()
+	defer c.made(p)
 	return c.HostFS.hMksock(p, perm)
 }
 
+// hRename forgets what each name held and that to was missing. A directory
+// moved carries the names below it, which the cache does not track by
+// directory, so moving one forgets the whole upper layer.
 func (c *CachedFS) hRename(from, to string, exchange bool) error {
-	defer c.Changed()
-	return c.HostFS.hRename(from, to, exchange)
+	err := c.HostFS.hRename(from, to, exchange)
+	moved := []string{to}
+	if exchange {
+		moved = append(moved, from)
+	}
+	for _, p := range moved {
+		if fi, lerr := c.HostFS.hLstat(p); err != nil || lerr != nil || fi.IsDir() {
+			c.Changed()
+			return err
+		}
+	}
+	c.mu.Lock()
+	c.gen++
+	delete(c.ids, from)
+	delete(c.ids, to)
+	delete(c.absent, to)
+	c.mu.Unlock()
+	return err
 }
 
 func (c *CachedFS) hUnlink(p string, dir bool) error {
-	defer c.Changed()
+	defer c.gone(p)
 	return c.HostFS.hUnlink(p, dir)
 }
 
 func (c *CachedFS) hLink(from, to string) error {
-	defer c.Changed()
+	defer c.made(to)
 	return c.HostFS.hLink(from, to)
 }
 
 func (c *CachedFS) hClone(from, to string) error {
-	defer c.Changed()
+	defer c.made(to)
 	return c.HostFS.hClone(from, to)
 }
 
 func (c *CachedFS) hCloneFile(f *os.File, to string) error {
-	defer c.Changed()
+	defer c.made(to)
 	return c.HostFS.hCloneFile(f, to)
 }

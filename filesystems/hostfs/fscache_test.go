@@ -61,3 +61,99 @@ func TestCacheForgetsRenamedUpper(t *testing.T) {
 		t.Fatalf("the new name is not found: %v", err)
 	}
 }
+
+// TestCacheCreateForgetsOnlyItsName checks a create forgets that its own name
+// was missing and nothing else: another name found missing stays so until a
+// change through the cache makes it.
+func TestCacheCreateForgetsOnlyItsName(t *testing.T) {
+	c, upper := cacheSetup(t)
+	a, b := filepath.Join(upper, "a"), filepath.Join(upper, "b")
+	for _, p := range []string{a, b} {
+		if _, err := c.hLstat(p); err == nil {
+			t.Fatalf("%s exists before it is made", p)
+		}
+	}
+	if err := c.hMkdir(a, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(b, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.hLstat(a); err != nil {
+		t.Fatalf("the made name is missing: %v", err)
+	}
+	if _, err := c.hLstat(b); err == nil {
+		t.Fatal("a create of one name forgot another's miss")
+	}
+	f, err := c.hOpen(a+"/f", os.O_CREATE|os.O_WRONLY, 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+	if _, err := c.hLstat(a + "/f"); err != nil {
+		t.Fatalf("a file made by an open is missing: %v", err)
+	}
+}
+
+// TestCacheRenameReplacesFile checks a file renamed over another is what a
+// lookup of the target finds, and its old name is gone.
+func TestCacheRenameReplacesFile(t *testing.T) {
+	c, upper := cacheSetup(t)
+	a, b := filepath.Join(upper, "a"), filepath.Join(upper, "b")
+	for _, p := range []string{a, b} {
+		f, err := c.hOpen(p, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.Close()
+	}
+	fa, err := c.hLstatID(a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.hLstatID(b); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.hRename(a, b, false); err != nil {
+		t.Fatal(err)
+	}
+	fb, err := c.hLstatID(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	da, ia := HostDevIno(fa)
+	if db, ib := HostDevIno(fb); da != db || ia != ib {
+		t.Error("the target still reads as the file it replaced")
+	}
+	if _, err := c.hLstatID(a); err == nil {
+		t.Error("the old name is still found after the rename")
+	}
+	if err := c.hUnlink(b, false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.hLstatID(b); err == nil {
+		t.Error("an unlinked name is still found")
+	}
+}
+
+// TestCacheRenameDirCarriesNames checks a directory renamed onto a name below
+// which paths were missing makes them found.
+func TestCacheRenameDirCarriesNames(t *testing.T) {
+	c, upper := cacheSetup(t)
+	from, to := filepath.Join(upper, "from"), filepath.Join(upper, "to")
+	if _, err := c.hLstat(to + "/x"); err == nil {
+		t.Fatal("to/x exists before it is made")
+	}
+	if err := c.hMkdir(from, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.hMkdir(from+"/x", 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.hRename(from, to, false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.hLstat(to + "/x"); err != nil {
+		t.Fatalf("a name the rename carried is missing: %v", err)
+	}
+}
