@@ -370,7 +370,7 @@ stubs:
 ```sh
 go build ./cmd/laboon
 go test ./...
-go test ./sandbox/
+go test ./internal/sandbox/
 ```
 
 Zig is needed only after editing a stub: `make stubs` rebuilds the stubs with

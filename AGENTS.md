@@ -62,8 +62,9 @@ become an I/O engine.
   admits (`arch.guest`, `stub/zig/seccomp.zig`) is the boundary: its channel,
   futexes, signals, clocks, a new thread, its exit and the stdio fast path.
   Mapping memory, holding descriptors and forking happen only on the process's
-  host-op thread (`sandbox/hop_linux.go`), which never runs guest code and keeps
-  its loop's state in registers, because the guest can write everything else.
+  host-op thread (`internal/sandbox/hop_linux.go`), which never runs guest
+  code and keeps its loop's state in registers, because the guest can write
+  everything else.
   Do not widen the guest filter or make the hop loop read writable memory for
   convenience; route the call through the hop thread instead.
 
@@ -76,7 +77,7 @@ become an I/O engine.
 
 ## Rule 5: libraries take options, not environment
 
-- `laboon`, `sandbox`, `oci`, `vfs`, and `rewrite` read **no** environment
+- `laboon`, `sandbox`, `oci`, `namespace`, and `rewrite` read **no** environment
   variables; behavior is set through `With…` options (`options.go`) or a
   `Config`. Only `cmd/laboon`, examples, and test tooling read the environment.
 - The public default is permissive where a developer expects it (RWX guest
@@ -94,8 +95,9 @@ become an I/O engine.
   future daemon (Docker-API compatible plus ConnectRPC) is its own module too,
   keeping heavy client deps out of the core. Build the CLI with
   `go build ./cmd/laboon`.
-- `go test ./...` for the Go side; the sandbox suite (`go test ./sandbox/`) is
-  the main gate for guest-behavior changes. Zig stubs build through `build/`.
+- `go test ./...` for the Go side; the sandbox suite
+  (`go test ./internal/sandbox/`) is the main gate for guest-behavior changes.
+  Zig stubs build through `build/`.
 - Never use a sleep, timeout, or periodic recheck as a correctness fix, and
   never inject a delay to reproduce a race — fix the synchronization.
 - Keep comments minimal; prefer code that reads without them. Do not tag a
