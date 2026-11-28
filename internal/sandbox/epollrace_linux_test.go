@@ -70,6 +70,9 @@ func TestEpollCollectFolds(t *testing.T) {
 // TestEpollCollectAllocs checks that, with the pooled scratch epollWait uses,
 // folding host events and encoding them allocates nothing once warm.
 func TestEpollCollectAllocs(t *testing.T) {
+	if raceEnabled {
+		t.Skip("sync.Pool drops items at random under the race detector")
+	}
 	ep := &epoll{interest: map[int]epollReg{
 		3: {d: &dfile{}, events: unix.EPOLLIN | unix.EPOLLOUT, data: 3, id: 1, wfd: 9, xfd: -1},
 		4: {d: &dfile{}, events: unix.EPOLLIN, data: 4, id: 2, wfd: -1, xfd: -1},
