@@ -48,18 +48,30 @@ func TestPlaceAmongReserved(t *testing.T) {
 	for round := range 300 {
 		m := newMemProc(1)
 		var all []run
-		for range rng.IntN(40) {
+		for i := range rng.IntN(40) {
 			a := lo + rng.Uint64N(4096)*ps
 			b := a + (1+rng.Uint64N(64))*ps
-			all = append(all, run{lo: a, hi: b})
-			switch rng.IntN(3) {
+			switch rng.IntN(5) {
 			case 0:
 				m.reserved.add(a, b)
 			case 1:
 				m.vm.addForeign(a, b)
+			case 2:
+				// A thread's own stack may end mid-page; it blocks the whole page.
+				if m.ownStack == nil {
+					m.ownStack = map[int]run{}
+				}
+				m.ownStack[i] = run{lo: a, hi: b - 1 - rng.Uint64N(ps-1)}
+			case 3:
+				if m.stackLo != 0 {
+					continue
+				}
+				m.stackLo = b
+				a = b - min(b, stackGuardGap())
 			default:
 				m.vm.add(a, b, false)
 			}
+			all = append(all, run{lo: a, hi: b})
 		}
 		slices.SortFunc(all, func(x, y run) int { return cmp.Compare(x.lo, y.lo) })
 		var gaps []run
@@ -100,22 +112,39 @@ func TestPlaceAmongReserved(t *testing.T) {
 
 // BenchmarkPlaceReserved: placing a mapping and checking it against the
 // reserved ranges costs the same however many trampoline chunks a process
-// has reserved.
+// has reserved away from where it places (sparse), and grows with the chunks
+// it must step past when they fill the space below the mmap base, each gap
+// too small for the mapping (dense).
 func BenchmarkPlaceReserved(b *testing.B) {
-	for _, n := range []int{0, 1000, 10000, 100000} {
-		b.Run(fmt.Sprint(n), func(b *testing.B) {
-			g := &dguest{mp: newMemProc(1)}
-			g.mp.lay = mmapLayout{base: 0x7f0000000000, legacyBase: 0x10000000, norand: true}
-			for i := range uint64(n) {
-				g.reserve(0x100000000000+i<<20, chunkSize)
+	const base = 0x7f0000000000
+	for _, dense := range []bool{false, true} {
+		for _, n := range []int{0, 1000, 10000, 100000} {
+			name := fmt.Sprintf("sparse/%d", n)
+			if dense {
+				name = fmt.Sprintf("dense/%d", n)
 			}
-			b.ReportAllocs()
-			for b.Loop() {
-				a, ok := g.mp.place(0, 1<<20, 0, true)
-				if !ok || g.isReserved(a, 1<<20) {
-					b.Fatal("no room")
-				}
-			}
-		})
+			b.Run(name, func(b *testing.B) {
+				benchPlace(b, base, n, dense)
+			})
+		}
+	}
+}
+
+func benchPlace(b *testing.B, base uint64, n int, dense bool) {
+	g := &dguest{mp: newMemProc(1)}
+	g.mp.lay = mmapLayout{base: base, legacyBase: 0x10000000, norand: true}
+	for i := range uint64(n) {
+		at := 0x100000000000 + i<<20
+		if dense {
+			at = base - (i+1)*(chunkSize+pageSize)
+		}
+		g.reserve(at, chunkSize)
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		a, ok := g.mp.place(0, 1<<20, 0, true)
+		if !ok || g.isReserved(a, 1<<20) {
+			b.Fatal("no room")
+		}
 	}
 }
