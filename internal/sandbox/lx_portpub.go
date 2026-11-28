@@ -40,6 +40,14 @@ func (s *nftState) dnatPubs() map[uint16]hostPub {
 // reconcilePublish brings the host listeners for netns into line with the DNAT
 // rules its firewall now holds: a listener is opened for each newly published
 // port and closed when its rule is removed or retargeted. Caller holds n.mu.
+// dropPubs closes the host listeners namespace id published; n.mu is held.
+func (n *dnet) dropPubs(id int32) {
+	for _, p := range n.pubs[id] {
+		unix.Close(p.fd)
+	}
+	delete(n.pubs, id)
+}
+
 func (n *dnet) reconcilePublish(netns int32) {
 	s := n.nftns[netns]
 	if s == nil {

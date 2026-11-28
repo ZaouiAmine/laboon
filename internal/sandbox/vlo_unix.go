@@ -128,6 +128,7 @@ func (g *dguest) toVlo(d *dfile) lxErrno {
 	keepOpts(d.sk, hostFd(d.f))
 	d.swapFile(nf)
 	d.sk.virt, d.sk.netns = true, g.ps.netns.Load()
+	d.sk.nsRef.set(g.dfs, d.sk.netns)
 	return 0
 }
 
@@ -327,6 +328,7 @@ func (g *dguest) adoptVlo(d *dfile) {
 	d.sk.mu.Unlock()
 	d.swapFile(f)
 	d.sk.virt, d.sk.netns = true, g.ps.netns.Load()
+	d.sk.nsRef.set(g.dfs, d.sk.netns)
 }
 
 // vloSend sends a datagram from d's side of the run's own loopback to
@@ -405,6 +407,7 @@ func (g *dguest) vloAccepted(d *dfile, nfd int) *dfile {
 	vnetStreamBufs(nfd)
 	nd := newSockFile(nfd, d.sk.family, lxSockStream, d.sk.proto)
 	nd.sk.virt, nd.sk.netns = true, g.ps.netns.Load()
+	nd.sk.nsRef.set(g.dfs, nd.sk.netns)
 	c, dst := vkey{ip: 127<<24 | 1, port: d.sk.vk.port}, vkey{ip: 127<<24 | 1, port: d.sk.vk.port}
 	if src, to, ok := g.netState().vpeer(nfd, nd.sk.netns); ok {
 		c = src

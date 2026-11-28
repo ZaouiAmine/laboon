@@ -145,7 +145,7 @@ func TestNetModelVethPair(t *testing.T) {
 	if !ok {
 		t.Fatal("vethPeer not detected")
 	}
-	n.createVeth(m, body, pb, container)
+	n.createVeth(m, 0, body, pb, container)
 
 	if len(m.links) != 1 || m.links[0].kind != "veth" || m.links[0].master != 100 {
 		t.Fatalf("host veth end wrong: %+v", m.links)
@@ -166,6 +166,13 @@ func TestNetModelVethPair(t *testing.T) {
 	if m.links[0].peer != pl.index || pl.peer != m.links[0].index {
 		t.Fatalf("veth ends not cross-linked: host.peer=%d peer.idx=%d peer.peer=%d host.idx=%d",
 			m.links[0].peer, pl.index, pl.peer, m.links[0].index)
+	}
+
+	// The container's namespace ending takes the host end with it, and gives
+	// back what both held.
+	n.dropNetns(container)
+	if len(m.links) != 0 || n.nets[container] != nil || n.nlUsed != 0 {
+		t.Fatalf("after the container netns ended: host links %+v, container model %v, budget in use %d", m.links, n.nets[container], n.nlUsed)
 	}
 }
 

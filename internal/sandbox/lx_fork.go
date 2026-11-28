@@ -265,8 +265,7 @@ func (g *dguest) cloneNamespaces(ps *pstate, gpid int, flags uint64) {
 		ps.ns = g.ps.childPidNs // a prior unshare(CLONE_NEWPID) placed the caller's children here
 	}
 	if flags&lxCloneNewNet != 0 {
-		ps.netns.Store(int32(fs.nextNsID)) // empty: no host network there
-		fs.nextNsID++
+		ps.netns.Store(fs.newNetns()) // empty: no host network there
 	}
 	if flags&lxCloneNewUts != 0 {
 		ps.uts = g.utsNS().clone()
@@ -275,5 +274,6 @@ func (g *dguest) cloneNamespaces(ps *pstate, gpid int, flags uint64) {
 		ps.mntns = fs.nextNsID // its mounts are dropped when it empties
 		fs.nextNsID++
 	}
+	fs.netHold(ps.netns.Load())
 	ps.ns.register(gpid)
 }

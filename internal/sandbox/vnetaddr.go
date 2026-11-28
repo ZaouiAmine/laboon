@@ -32,6 +32,33 @@ func (n *dnet) syncIPNetns(netns int32, m *netModel) {
 	}
 }
 
+// syncAddr is syncIPNetns for the one address an RTM_NEWADDR or RTM_DELADDR
+// body changed, so a namespace's work per address does not grow with every
+// address the run holds. The caller holds n.mu.
+func (n *dnet) syncAddr(netns int32, m *netModel, body []byte) {
+	at := parseNlAttrs(body[8:])
+	ip := at[ifaLocal]
+	if ip == nil {
+		ip = at[ifaAddress]
+	}
+	if int(body[0]) != lxAFInet || len(ip) != 4 || net.IP(ip).IsLoopback() {
+		return
+	}
+	if n.ipNetns == nil {
+		n.ipNetns = map[uint32]int32{}
+	}
+	k := beIP(ip)
+	for _, l := range m.links {
+		if l.has[addrKey(lxAFInet, ip)] {
+			n.ipNetns[k] = netns
+			return
+		}
+	}
+	if n.ipNetns[k] == netns {
+		delete(n.ipNetns, k)
+	}
+}
+
 // onVirtualNet reports whether ip is an address on the run's virtual network as
 // the model describes it: an address assigned to some namespace, or one on-link
 // with an interface of the connecting namespace. This replaces a hard-coded

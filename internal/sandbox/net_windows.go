@@ -105,6 +105,7 @@ type dsock struct {
 	vscope   bool   // a loop socket bound to an address of the run's virtual network, in its run-wide table
 	lo       bool   // a host INET socket bound to a wildcard, its port held on the run's own loopback too (loopClaim)
 	netns    int32  // a loop socket's network namespace
+	nsRef    nsHold // its hold on netns
 	name     []byte // guest sockaddr it is bound to (AF_UNIX), nil if none
 	peer     []byte // guest sockaddr of the peer, nil if none
 	key      any    // its entry in dnet.names (a bound AF_UNIX name)
@@ -194,9 +195,13 @@ func (g *dguest) netState() *dnet {
 		n := &dnet{eg: newEgress(g.cfg), bus: make(chan struct{}), names: map[any]*dsock{}}
 		n.cond = sync.NewCond(&n.mu)
 		g.dfs.net = n
+		g.dfs.netReady.Store(n)
 	})
 	return g.dfs.net
 }
+
+// dropPubs: a Windows run publishes no host ports from its firewall rules.
+func (n *dnet) dropPubs(int32) {}
 
 // close ends the run's networking; each socket closes with its description.
 func (n *dnet) close() {}
@@ -391,6 +396,7 @@ func (g *dguest) socket(family, typ, proto int) int64 {
 		return sErr(lxEAFNOSUPPORT)
 	}
 	s := g.netState().newSock(family, typ, proto, g.creds(), g.ps.netns.Load())
+	s.nsRef.set(g.dfs, s.netns)
 	if family == lxAFNetlink {
 		s.nl = newNlDump(g.guestPageSize())
 	}
@@ -448,6 +454,7 @@ func (g *dguest) socketpair(family, typ, proto int, svAddr uint64) int64 {
 
 // close is the socket's end with its last description.
 func (s *dsock) close() {
+	s.nsRef.drop()
 	n := s.n
 	n.mu.Lock()
 	if s.closed {
@@ -766,6 +773,7 @@ func (g *dguest) bind(fd int64, addr, addrlen uint64) int64 {
 		n.mu.Lock()
 		s.loop, s.netns = true, g.ps.netns.Load()
 		n.mu.Unlock()
+		s.nsRef.set(g.dfs, s.netns)
 		return g.loopBind(s, raw)
 	}
 	own := ap.Addr().Unmap().IsUnspecified()

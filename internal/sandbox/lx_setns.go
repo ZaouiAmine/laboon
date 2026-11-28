@@ -43,15 +43,14 @@ func (g *dguest) setns(fd, nstype int64) int64 {
 		// runtime hands a container's netns to the process that runs in it);
 		// joining any other namespace descriptor moves the caller into a fresh
 		// isolated one (laboon has no other per-namespace network state).
-		if ns, ok := g.dfs.nsBindNetns(d.name()); ok {
-			g.ps.netns.Store(ns)
-		} else {
-			fs := g.dfs
+		fs := g.dfs
+		ns, ok := fs.nsBindNetns(d.name())
+		if !ok {
 			fs.mu.Lock()
-			g.ps.netns.Store(int32(fs.nextNsID))
-			fs.nextNsID++
+			ns = fs.newNetns()
 			fs.mu.Unlock()
 		}
+		fs.setNetns(g.ps, ns)
 	}
 	// The other namespace kinds carry no state laboon changes here; accept the
 	// join so a runtime's namespace setup proceeds.
@@ -62,18 +61,27 @@ func (g *dguest) setns(fd, nstype int64) int64 {
 // the given network namespace. statfs then reports nsfs there (a runtime checks
 // the magic before joining it) and setns through the file enters that namespace.
 func (fs *dfs) addNsBind(p string, netns int32) {
+	fs.netHold(netns)
 	fs.nsBindMu.Lock()
 	if fs.nsBinds == nil {
 		fs.nsBinds = map[string]int32{}
 	}
+	old, had := fs.nsBinds[p]
 	fs.nsBinds[p] = netns
 	fs.nsBindMu.Unlock()
+	if had {
+		fs.netRelease(old)
+	}
 }
 
 func (fs *dfs) rmNsBind(p string) {
 	fs.nsBindMu.Lock()
+	old, had := fs.nsBinds[p]
 	delete(fs.nsBinds, p)
 	fs.nsBindMu.Unlock()
+	if had {
+		fs.netRelease(old)
+	}
 }
 
 func (fs *dfs) isNsBind(p string) bool {

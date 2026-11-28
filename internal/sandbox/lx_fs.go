@@ -108,6 +108,10 @@ type dfs struct {
 	netOnce sync.Once
 	net     *dnet // sockets' shared state, set up on first use
 
+	netReady atomic.Pointer[dnet] // net, for a reader outside netOnce
+	netRefMu sync.Mutex           // guards netRefs
+	netRefs  map[int32]int        // the holds on each live network namespace (netns_refs.go)
+
 	memUsed atomic.Int64 // guest memory committed, for Config.MaxBytes (Linux, where the supervisor maps it)
 
 	sr atomic.Pointer[sigRun] // the run's signal state, from newSigRun until its close

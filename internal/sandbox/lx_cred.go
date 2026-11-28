@@ -520,9 +520,9 @@ func (g *dguest) unshare(flags int64) int64 {
 		// namespace, cutting it off from the host network.
 		fs := g.dfs
 		fs.mu.Lock()
-		g.ps.netns.Store(int32(fs.nextNsID))
-		fs.nextNsID++
+		id := fs.newNetns()
 		fs.mu.Unlock()
+		fs.setNetns(g.ps, id)
 	}
 	const cloneNewUts = 0x04000000
 	if flags&cloneNewUts != 0 {

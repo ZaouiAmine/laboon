@@ -453,6 +453,7 @@ func (fs *dfs) processExit(ps *pstate, code int, clean bool) {
 	if dropNs != 0 {
 		fs.dropMntnsMounts(dropNs)
 	}
+	fs.netRelease(ps.netns.Swap(0))
 	if pi != nil {
 		pi.dropExe()
 	}

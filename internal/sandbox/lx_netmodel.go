@@ -37,9 +37,13 @@ type netLink struct {
 	hw     [6]byte
 	master int32 // IFLA_MASTER: the bridge this link is enslaved to (0 = none)
 	peer   int32 // IFLA_LINK: the peer interface index (a veth's other end)
+	peerNs int32 // a veth pair's end: the namespace its other end is in
 	loop   bool  // loopback
 	addrs  []netAddr
+	has    map[string]bool // addrKey of each of addrs
 }
+
+func addrKey(family int, ip []byte) string { return string(rune(family)) + string(ip) }
 
 // netRoute is one route. A nil dst is the default route.
 type netRoute struct {
@@ -208,14 +212,17 @@ func (m *netModel) byName(name string) *netLink {
 
 // addAddr adds an address to the link unless it already has it.
 func (m *netModel) addAddr(l *netLink, family int, ip []byte, prefix uint8) lxErrno {
-	for _, a := range l.addrs {
-		if a.family == family && string(a.ip) == string(ip) {
-			return 0
-		}
+	k := addrKey(family, ip)
+	if l.has[k] {
+		return 0
 	}
 	if !nlCharge(m.used, nlAddrCost) {
 		return lxENOMEM
 	}
+	if l.has == nil {
+		l.has = map[string]bool{}
+	}
+	l.has[k] = true
 	l.addrs = append(l.addrs, netAddr{family: family, ip: append([]byte(nil), ip...), prefix: prefix})
 	return 0
 }
@@ -345,7 +352,7 @@ func (g *dguest) nlModeled(typ, flags uint16, seq, pid uint32, rq, body []byte, 
 			if fd := vethPeerNetns(peerBody); fd >= 0 {
 				target = g.resolveNetnsFd(fd, netns)
 			}
-			if e := n.createVeth(m, body, peerBody, target); e != 0 {
+			if e := n.createVeth(m, netns, body, peerBody, target); e != 0 {
 				out = append(out, nlOut{dgram: nlErr(seq, pid, e, rq)})
 			} else if flags&nlmFAck != 0 {
 				out = append(out, nlOut{dgram: nlErr(seq, pid, 0, rq)})
@@ -361,7 +368,11 @@ func (g *dguest) nlModeled(typ, flags uint16, seq, pid uint32, rq, body []byte, 
 			if e != 0 { // the kernel always reports an error, ack or not
 				out = append(out, nlOut{dgram: nlErr(seq, pid, e, rq)})
 			} else {
-				if netns != 0 {
+				switch {
+				case netns == 0:
+				case typ == rtmNewaddr || typ == rtmDeladdr:
+					n.syncAddr(netns, m, body)
+				default:
 					n.syncIPNetns(netns, m) // feed vnet delivery from the model
 				}
 				if flags&nlmFAck != 0 {
@@ -435,7 +446,7 @@ func newVethEnd(m *netModel, at map[uint16][]byte) *netLink {
 // createVeth creates a veth pair: the primary end in m (the sending socket's
 // namespace) and the peer end in the target namespace's model, each pointing at
 // the other via IFLA_LINK. Caller holds n.mu.
-func (n *dnet) createVeth(m *netModel, body, peerBody []byte, target int32) lxErrno {
+func (n *dnet) createVeth(m *netModel, self int32, body, peerBody []byte, target int32) lxErrno {
 	at, pat := parseNlAttrs(body[16:]), parseNlAttrs(peerBody[16:])
 	if len(cstr(at[iflaIfname])) > ifNameMax || len(cstr(pat[iflaIfname])) > ifNameMax {
 		return lxEINVAL
@@ -447,6 +458,7 @@ func (n *dnet) createVeth(m *netModel, body, peerBody []byte, target int32) lxEr
 	pm := n.linkModel(target)
 	peer := newVethEnd(pm, pat)
 	host.peer, peer.peer = peer.index, host.index
+	host.peerNs, peer.peerNs = target, self
 	m.links = append(m.links, host)
 	pm.links = append(pm.links, peer)
 	return 0
@@ -571,6 +583,10 @@ func (g *dguest) nlConfigure(m *netModel, typ uint16, body []byte) lxErrno {
 		}
 		ip := append([]byte(nil), raw...)
 		if typ == rtmDeladdr {
+			if !l.has[addrKey(fam, ip)] {
+				return 0
+			}
+			delete(l.has, addrKey(fam, ip))
 			for i, a := range l.addrs {
 				if a.family == fam && string(a.ip) == string(ip) {
 					nlRefund(m.used, nlAddrCost)

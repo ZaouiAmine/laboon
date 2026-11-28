@@ -1225,6 +1225,7 @@ func (g *dguest) vaccept(listener *dfile, nfd int) *dfile {
 	nd := newSockFile(nfd, fam, lxSockStream, listener.sk.proto)
 	nd.sk.virt = true
 	nd.sk.netns = listener.sk.netns
+	nd.sk.nsRef.set(g.dfs, nd.sk.netns)
 	listener.sk.mu.Lock()
 	nd.sk.name = listener.sk.name // the accepted side's local address is the listener's
 	k := listener.sk.vk

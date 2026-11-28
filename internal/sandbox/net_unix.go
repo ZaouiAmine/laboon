@@ -40,6 +40,7 @@ type dsock struct {
 
 	virt   bool   // a virtual INET socket in a non-host netns (vnet; no host network)
 	netns  int32  // the network namespace this socket belongs to, captured at socket()
+	nsRef  nsHold // its hold on netns
 	vbound bool   // vnet: this socket holds a port reservation (sk.vk)
 	vudp   bool   // vnet: the reservation is a datagram endpoint (dnet.vudps)
 	vk     vkey   // vnet: the endpoint reservation key
@@ -80,6 +81,7 @@ type vsrc struct {
 }
 
 func (s *dsock) close() {
+	s.nsRef.drop()
 	if s.vlo != nil {
 		s.vlo.Close()
 	}
@@ -170,6 +172,7 @@ func (g *dguest) netState() *dnet {
 			n.dir = dir
 		}
 		g.dfs.net = n
+		g.dfs.netReady.Store(n)
 	})
 	return g.dfs.net
 }
@@ -295,6 +298,7 @@ func (g *dguest) socket(family, typ, proto int) int64 {
 		d := newSockFile(fd, family, base, proto)
 		d.sk.virt = true
 		d.sk.netns = g.ps.netns.Load()
+		d.sk.nsRef.set(g.dfs, d.sk.netns)
 		return g.installSock(d, flags)
 	}
 	hbase := base

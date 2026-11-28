@@ -550,6 +550,7 @@ func (g *dguest) loopConnect(d *dfile, raw []byte) int64 {
 	}
 	n.ino++
 	srv := &dsock{family: l.family, typ: s.typ, proto: s.proto, n: n, ino: n.ino, cred: l.cred, maxBack: 128, loop: true, netns: l.netns}
+	srv.nsRef.set(g.dfs, srv.netns)
 	srv.laddr = netip.AddrPortFrom(loopDst(ap.Addr()), ap.Port())
 	srv.name, srv.peer = loopAs(srv.laddr, l.family), loopAs(s.laddr, l.family)
 	srv.pair, s.pair = s, srv
