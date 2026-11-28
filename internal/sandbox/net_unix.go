@@ -158,8 +158,9 @@ type dnet struct {
 	ipNetns map[uint32]int32             // vnet: virtual-network address -> the namespace it is assigned to
 	pubs    map[int32]map[uint16]hostPub // vnet: realized -p publications per namespace, by host port
 
-	nets  map[int32]*netModel // per-netns interface/address/route model (routing netlink)
-	nftns map[int32]*nftState // per-netns nftables ruleset (netfilter netlink)
+	nets   map[int32]*netModel // per-netns interface/address/route model (routing netlink)
+	nftns  map[int32]*nftState // per-netns nftables ruleset (netfilter netlink)
+	nlUsed int                 // bytes the netlink models hold, against nlBudget
 }
 
 func (g *dguest) netState() *dnet {

@@ -130,6 +130,46 @@ type nftState struct {
 	tables  []*nftTable
 	gen     uint32
 	nextHdl uint64
+	used    *int // the run's netlink model bytes (nlBudget)
+}
+
+// Tables, chains and sets, whose names are at most nftNameMax bytes as on
+// Linux, cost nftObjCost each; rules and set elements cost their size.
+const (
+	nftObjCost = 512
+	nftNameMax = 256
+)
+
+func (s *nftState) charge(n int) bool { return nlCharge(s.used, n) }
+func (s *nftState) refund(n int)      { nlRefund(s.used, n) }
+
+func ruleCost(r *nftRule) int { return 64 + len(r.exprs) }
+
+func chainCost(c *nftChain) int {
+	n := nftObjCost
+	for _, r := range c.rules {
+		n += ruleCost(r)
+	}
+	return n
+}
+
+func setCost(st *nftSet) int {
+	n := nftObjCost
+	for _, e := range st.elems {
+		n += 16 + len(e)
+	}
+	return n
+}
+
+func tableCost(t *nftTable) int {
+	n := nftObjCost
+	for _, c := range t.chains {
+		n += chainCost(c)
+	}
+	for _, st := range t.sets {
+		n += setCost(st)
+	}
+	return n
 }
 
 func (s *nftState) handle() uint64 { s.nextHdl++; return s.nextHdl }
@@ -169,7 +209,7 @@ func (n *dnet) nftModel(netns int32) *nftState {
 	}
 	s := n.nftns[netns]
 	if s == nil {
-		s = &nftState{gen: 1}
+		s = &nftState{gen: 1, used: &n.nlUsed}
 		n.nftns[netns] = s
 	}
 	return s
@@ -236,9 +276,10 @@ func (g *dguest) nftReplies(req []byte, netns int32) []nlOut {
 		}
 		off += (l + 3) &^ 3
 	}
-	if committed {
+	if committed && g.cfg.Net {
 		// Realize any -p publications the firewall now describes (host listeners
-		// relaying into the virtual network); a no-op where none changed.
+		// relaying into the virtual network); a no-op where none changed. A run
+		// without networking keeps its rules but reaches nothing outside it.
 		n.reconcilePublish(netns)
 	}
 	return out
@@ -261,8 +302,14 @@ func (g *dguest) nftDispatch(s *nftState, msg, flags uint16, seq, pid uint32, bo
 		if name == "" {
 			return nil, lxEINVAL
 		}
+		if len(name) > nftNameMax {
+			return nil, lxENAMETOOLONG
+		}
 		t := s.table(family, name)
 		if t == nil {
+			if !s.charge(nftObjCost) {
+				return nil, lxENOMEM
+			}
 			t = &nftTable{family: family, name: name, handle: s.handle()}
 			s.tables = append(s.tables, t)
 		}
@@ -271,6 +318,7 @@ func (g *dguest) nftDispatch(s *nftState, msg, flags uint16, seq, pid uint32, bo
 		name := cstr(at[nftaTableName])
 		for i, t := range s.tables {
 			if t.family == family && (name == "" || t.name == name) {
+				s.refund(tableCost(t))
 				s.tables = append(s.tables[:i], s.tables[i+1:]...)
 				if name != "" {
 					break
@@ -284,8 +332,14 @@ func (g *dguest) nftDispatch(s *nftState, msg, flags uint16, seq, pid uint32, bo
 			return nil, lxENOENT
 		}
 		name := cstr(at[nftaChainName])
+		if len(name) > nftNameMax || len(cstr(at[nftaChainType])) > nftNameMax {
+			return nil, lxENAMETOOLONG
+		}
 		c := t.chain(name)
 		if c == nil {
+			if !s.charge(nftObjCost) {
+				return nil, lxENOMEM
+			}
 			c = &nftChain{name: name, handle: s.handle(), policy: vcAccept} // the kernel's default, NF_ACCEPT
 			t.chains = append(t.chains, c)
 		}
@@ -314,6 +368,7 @@ func (g *dguest) nftDispatch(s *nftState, msg, flags uint16, seq, pid uint32, bo
 		name := cstr(at[nftaChainName])
 		for i, c := range t.chains {
 			if c.name == name {
+				s.refund(chainCost(c))
 				t.chains = append(t.chains[:i], t.chains[i+1:]...)
 				break
 			}
@@ -328,7 +383,12 @@ func (g *dguest) nftDispatch(s *nftState, msg, flags uint16, seq, pid uint32, bo
 		if c == nil {
 			return nil, lxENOENT
 		}
-		c.rules = append(c.rules, &nftRule{handle: s.handle(), exprs: append([]byte(nil), at[nftaRuleExpressions]...)})
+		r := &nftRule{exprs: append([]byte(nil), at[nftaRuleExpressions]...)}
+		if !s.charge(ruleCost(r)) {
+			return nil, lxENOMEM
+		}
+		r.handle = s.handle()
+		c.rules = append(c.rules, r)
 		return nil, 0
 	case nftMsgDelRule:
 		t := s.table(family, cstr(at[nftaRuleTable]))
@@ -343,11 +403,13 @@ func (g *dguest) nftDispatch(s *nftState, msg, flags uint16, seq, pid uint32, bo
 			hdl := be64(h)
 			for i, r := range c.rules {
 				if r.handle == hdl {
+					s.refund(ruleCost(r))
 					c.rules = append(c.rules[:i], c.rules[i+1:]...)
 					break
 				}
 			}
 		} else {
+			s.refund(chainCost(c) - nftObjCost)
 			c.rules = nil // no handle: flush the chain's rules
 		}
 		return nil, 0
@@ -357,8 +419,14 @@ func (g *dguest) nftDispatch(s *nftState, msg, flags uint16, seq, pid uint32, bo
 			return nil, lxENOENT
 		}
 		name := cstr(at[nftaSetName])
+		if len(name) > nftNameMax {
+			return nil, lxENAMETOOLONG
+		}
 		st := t.set(name)
 		if st == nil {
+			if !s.charge(nftObjCost) {
+				return nil, lxENOMEM
+			}
 			st = &nftSet{name: name, handle: s.handle()}
 			t.sets = append(t.sets, st)
 		}
@@ -371,6 +439,7 @@ func (g *dguest) nftDispatch(s *nftState, msg, flags uint16, seq, pid uint32, bo
 		name := cstr(at[nftaSetName])
 		for i, st := range t.sets {
 			if st.name == name {
+				s.refund(setCost(st))
 				t.sets = append(t.sets[:i], t.sets[i+1:]...)
 				break
 			}
@@ -385,6 +454,9 @@ func (g *dguest) nftDispatch(s *nftState, msg, flags uint16, seq, pid uint32, bo
 		}
 		if st := t.set(cstr(at[nftaSetName])); st != nil {
 			if e := at[nftaSetElemList]; e != nil {
+				if !s.charge(16 + len(e)) {
+					return nil, lxENOMEM
+				}
 				st.elems = append(st.elems, append([]byte(nil), e...))
 			}
 		}
@@ -573,7 +645,12 @@ func nftAttrBE32(typ uint16, v uint32) []byte {
 	return rtattr(typ, b)
 }
 
+// be32 reads a big-endian attribute value; a guest rule's missing or short
+// attribute reads as 0.
 func be32(b []byte) uint32 {
+	if len(b) < 4 {
+		return 0
+	}
 	return uint32(b[3]) | uint32(b[2])<<8 | uint32(b[1])<<16 | uint32(b[0])<<24
 }
 

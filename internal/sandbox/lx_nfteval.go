@@ -323,8 +323,15 @@ func evalExpr(name string, d []byte, regs map[uint32][]byte, pkt *nftPkt, res *n
 	return true // an unknown expression does not fail the match
 }
 
+// nftRegBytes is the register file a load fills at most: Linux refuses a rule
+// whose load is longer (nft_parse_register_store).
+const nftRegBytes = 64
+
 // loadPayload reads l bytes at offset off of the network or transport header.
 func loadPayload(pkt *nftPkt, base, off, l int) []byte {
+	if l < 0 || l > nftRegBytes {
+		return nil
+	}
 	var hdr []byte
 	switch base {
 	case payloadNetwork:

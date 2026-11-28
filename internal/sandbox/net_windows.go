@@ -186,6 +186,7 @@ type dnet struct {
 	ipNetns map[uint32]int32    // the virtual network: an address -> the namespace it is assigned to
 	mcDev   map[mcDevKey]int    // the multicast groups each interface took in, with how many loop sockets joined each there
 	nftns   map[int32]*nftState // per-netns nftables ruleset (netfilter netlink)
+	nlUsed  int                 // bytes the netlink models hold, against nlBudget
 }
 
 func (g *dguest) netState() *dnet {

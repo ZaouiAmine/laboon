@@ -60,6 +60,56 @@ type netModel struct {
 	links   []*netLink
 	routes  []netRoute
 	nextIdx int32
+	used    *int // the run's netlink model bytes (nlBudget)
+}
+
+// A run's netlink models (interfaces, addresses and routes, and the nftables
+// rulesets) together hold at most nlBudget bytes, so a guest cannot grow the
+// supervisor's memory, or the per-packet work, without bound.
+const (
+	nlBudget    = 64 << 20
+	nlLinkCost  = 256
+	nlAddrCost  = 64
+	nlRouteCost = 128
+	ifNameMax   = 15 // IFNAMSIZ less its NUL
+)
+
+func nlCharge(used *int, n int) bool {
+	if used == nil {
+		return true
+	}
+	if *used+n > nlBudget {
+		return false
+	}
+	*used += n
+	return true
+}
+
+func nlRefund(used *int, n int) {
+	if used != nil {
+		*used -= n
+	}
+}
+
+// linkCost is what link l holds of the budget; a namespace's own loopback is
+// part of the namespace.
+func linkCost(l *netLink) int {
+	n := nlAddrCost * len(l.addrs)
+	if !l.loop {
+		n += nlLinkCost
+	}
+	return n
+}
+
+// ipLen is the address length of family, 0 for an unknown one.
+func ipLen(family int) int {
+	switch family {
+	case lxAFInet:
+		return 4
+	case lxAFInet6:
+		return 16
+	}
+	return 0
 }
 
 // seedNetns returns a fresh netns's model: a single loopback interface, DOWN and
@@ -92,6 +142,7 @@ func (n *dnet) linkModel(id int32) *netModel {
 		} else {
 			m = seedNetns()
 		}
+		m.used = &n.nlUsed
 		n.nets[id] = m
 	}
 	return m
@@ -156,13 +207,17 @@ func (m *netModel) byName(name string) *netLink {
 }
 
 // addAddr adds an address to the link unless it already has it.
-func (l *netLink) addAddr(family int, ip []byte, prefix uint8) {
+func (m *netModel) addAddr(l *netLink, family int, ip []byte, prefix uint8) lxErrno {
 	for _, a := range l.addrs {
 		if a.family == family && string(a.ip) == string(ip) {
-			return
+			return 0
 		}
 	}
+	if !nlCharge(m.used, nlAddrCost) {
+		return lxENOMEM
+	}
 	l.addrs = append(l.addrs, netAddr{family: family, ip: append([]byte(nil), ip...), prefix: prefix})
+	return 0
 }
 
 // parseNlAttrs walks a netlink attribute stream (after the fixed header) into a
@@ -290,8 +345,9 @@ func (g *dguest) nlModeled(typ, flags uint16, seq, pid uint32, rq, body []byte, 
 			if fd := vethPeerNetns(peerBody); fd >= 0 {
 				target = g.resolveNetnsFd(fd, netns)
 			}
-			n.createVeth(m, body, peerBody, target)
-			if flags&nlmFAck != 0 {
+			if e := n.createVeth(m, body, peerBody, target); e != 0 {
+				out = append(out, nlOut{dgram: nlErr(seq, pid, e, rq)})
+			} else if flags&nlmFAck != 0 {
 				out = append(out, nlOut{dgram: nlErr(seq, pid, 0, rq)})
 			}
 		} else if host && !m.owns(typ, body) {
@@ -379,13 +435,21 @@ func newVethEnd(m *netModel, at map[uint16][]byte) *netLink {
 // createVeth creates a veth pair: the primary end in m (the sending socket's
 // namespace) and the peer end in the target namespace's model, each pointing at
 // the other via IFLA_LINK. Caller holds n.mu.
-func (n *dnet) createVeth(m *netModel, body, peerBody []byte, target int32) {
-	host := newVethEnd(m, parseNlAttrs(body[16:]))
+func (n *dnet) createVeth(m *netModel, body, peerBody []byte, target int32) lxErrno {
+	at, pat := parseNlAttrs(body[16:]), parseNlAttrs(peerBody[16:])
+	if len(cstr(at[iflaIfname])) > ifNameMax || len(cstr(pat[iflaIfname])) > ifNameMax {
+		return lxEINVAL
+	}
+	if !nlCharge(&n.nlUsed, 2*nlLinkCost) {
+		return lxENOMEM
+	}
+	host := newVethEnd(m, at)
 	pm := n.linkModel(target)
-	peer := newVethEnd(pm, parseNlAttrs(peerBody[16:]))
+	peer := newVethEnd(pm, pat)
 	host.peer, peer.peer = peer.index, host.index
 	m.links = append(m.links, host)
 	pm.links = append(pm.links, peer)
+	return 0
 }
 
 // resolveNetnsFd maps a guest fd referring to a network-namespace file to its
@@ -415,6 +479,9 @@ func (g *dguest) nlConfigure(m *netModel, typ uint16, body []byte) lxErrno {
 		change := le32(body[12:])
 		at := parseNlAttrs(body[16:])
 		name := cstr(at[iflaIfname])
+		if len(name) > ifNameMax {
+			return lxEINVAL
+		}
 		var l *netLink
 		switch {
 		case index != 0:
@@ -426,11 +493,18 @@ func (g *dguest) nlConfigure(m *netModel, typ uint16, body []byte) lxErrno {
 			if typ == rtmSetlink {
 				return lxENODEV
 			}
-			l = &netLink{index: m.nextIdx, name: name, mtu: 1500}
-			m.nextIdx++
+			kind := ""
 			if li := at[iflaLinkinfo]; li != nil {
-				l.kind = cstr(parseNlAttrs(li)[iflaInfoKind])
+				kind = cstr(parseNlAttrs(li)[iflaInfoKind])
 			}
+			if len(kind) > ifNameMax {
+				return lxEOPNOTSUPP
+			}
+			if !nlCharge(m.used, nlLinkCost) {
+				return lxENOMEM
+			}
+			l = &netLink{index: m.nextIdx, name: name, mtu: 1500, kind: kind}
+			m.nextIdx++
 			m.links = append(m.links, l)
 		}
 		if mtu := at[iflaMtu]; len(mtu) >= 4 {
@@ -456,8 +530,12 @@ func (g *dguest) nlConfigure(m *netModel, typ uint16, body []byte) lxErrno {
 				// brought up (127.0.0.1/8 and ::1/128); a container runtime relies
 				// on that rather than adding them itself. (The kernel also drops
 				// ::1 when lo goes back down; not modelled -- lo is not toggled.)
-				l.addAddr(lxAFInet, []byte{127, 0, 0, 1}, 8)
-				l.addAddr(lxAFInet6, net.IPv6loopback, 128)
+				if e := m.addAddr(l, lxAFInet, []byte{127, 0, 0, 1}, 8); e != 0 {
+					return e
+				}
+				if e := m.addAddr(l, lxAFInet6, net.IPv6loopback, 128); e != 0 {
+					return e
+				}
 			}
 		}
 		return 0
@@ -468,6 +546,7 @@ func (g *dguest) nlConfigure(m *netModel, typ uint16, body []byte) lxErrno {
 		index := int32(le32(body[4:]))
 		for i, l := range m.links {
 			if l.index == index {
+				nlRefund(m.used, linkCost(l))
 				m.links = append(m.links[:i], m.links[i+1:]...)
 				return 0
 			}
@@ -494,17 +573,17 @@ func (g *dguest) nlConfigure(m *netModel, typ uint16, body []byte) lxErrno {
 		if typ == rtmDeladdr {
 			for i, a := range l.addrs {
 				if a.family == fam && string(a.ip) == string(ip) {
+					nlRefund(m.used, nlAddrCost)
 					l.addrs = append(l.addrs[:i], l.addrs[i+1:]...)
 					break
 				}
 			}
 			return 0
 		}
-		if len(ip) == 0 {
+		if len(ip) == 0 || len(ip) != ipLen(fam) {
 			return lxEINVAL
 		}
-		l.addAddr(fam, ip, prefix) // idempotent: a re-added address is not duplicated
-		return 0
+		return m.addAddr(l, fam, ip, prefix) // idempotent: a re-added address is not duplicated
 	case rtmNewroute, rtmDelroute:
 		if len(body) < 12 {
 			return lxEINVAL
@@ -520,9 +599,15 @@ func (g *dguest) nlConfigure(m *netModel, typ uint16, body []byte) lxErrno {
 		}
 		at := parseNlAttrs(body[12:])
 		if d := at[rtaDst]; d != nil {
+			if len(d) != ipLen(r.family) {
+				return lxEINVAL
+			}
 			r.dst = append([]byte(nil), d...)
 		}
 		if gw := at[rtaGateway]; gw != nil {
+			if len(gw) != ipLen(r.family) {
+				return lxEINVAL
+			}
 			r.gateway = append([]byte(nil), gw...)
 		}
 		if o := at[rtaOif]; len(o) >= 4 {
@@ -537,11 +622,15 @@ func (g *dguest) nlConfigure(m *netModel, typ uint16, body []byte) lxErrno {
 		if typ == rtmDelroute {
 			for i, e := range m.routes {
 				if e.family == r.family && e.dstLen == r.dstLen && e.table == r.table && string(e.dst) == string(r.dst) {
+					nlRefund(m.used, nlRouteCost)
 					m.routes = append(m.routes[:i], m.routes[i+1:]...)
 					break
 				}
 			}
 			return 0
+		}
+		if !nlCharge(m.used, nlRouteCost) {
+			return lxENOMEM
 		}
 		m.routes = append(m.routes, r)
 		return 0
