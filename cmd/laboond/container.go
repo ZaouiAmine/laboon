@@ -44,10 +44,14 @@ type container struct {
 	attachOnce sync.Once
 
 	done chan struct{} // closed when the run finishes
+
+	ctx  context.Context
+	kill context.CancelFunc // ends the run, as docker rm -f does
 }
 
 func newContainer(id string) *container {
-	return &container{id: id, created: time.Now(), attached: make(chan struct{}), done: make(chan struct{})}
+	ctx, kill := context.WithCancel(context.Background())
+	return &container{id: id, created: time.Now(), attached: make(chan struct{}), done: make(chan struct{}), ctx: ctx, kill: kill}
 }
 
 func (c *container) running() bool {
@@ -101,7 +105,7 @@ func (c *container) run(allowNet bool) {
 	if allowNet && !c.noNet {
 		opts = append(opts, laboon.WithNet())
 	}
-	code, err := laboon.RunImage(context.Background(), c.image, opts...)
+	code, err := laboon.RunImage(c.ctx, c.image, opts...)
 	c.mu.Lock()
 	c.exited = true
 	if err != nil && code == 0 {
