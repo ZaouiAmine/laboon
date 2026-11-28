@@ -28,6 +28,7 @@ type overlay struct {
 	// dirGens versions each directory's names, one counter per path hash; a
 	// change to the names in a directory bumps its counter once it is done.
 	dirGens [1024]atomic.Uint64
+	loose   bool // a layer reaches one directory by several paths
 	// making serializes the materialization of one overlay path in the top layer,
 	// so two threads in a CLONE_FILES group copying the same shared path up do not
 	// race to create it twice. One lock per path hash.
@@ -37,7 +38,15 @@ type overlay struct {
 // OverlayFS unions layers (lowest first, writable top last) into a copy-on-write
 // FileSystem. It takes the layers at construction and composes them; it keeps no
 // metadata store and touches no host state.
-func OverlayFS(layers ...FileSystem) FileSystem { return &overlay{layers: layers} }
+func OverlayFS(layers ...FileSystem) FileSystem {
+	f := &overlay{layers: layers}
+	for _, L := range layers {
+		if l, ok := L.(LooseNames); ok && l.LooseNames() {
+			f.loose = true
+		}
+	}
+	return f
+}
 
 func (f *overlay) makingLock(p string) *sync.RWMutex {
 	return &f.making[pathHash(p)%uint32(len(f.making))]
@@ -64,7 +73,12 @@ func (f *overlay) Touch() {
 func (f *overlay) Gen() uint64   { return f.mutGen.Load() }
 func (f *overlay) Epoch() uint64 { return f.epoch.Load() }
 
+// DirGen is the whole tree's version when a layer reaches one directory by
+// several paths, as a change cannot be filed under each of them.
 func (f *overlay) DirGen(dir string) uint64 {
+	if f.loose {
+		return f.mutGen.Load()
+	}
 	return f.dirGens[pathHash(dir)%uint32(len(f.dirGens))].Load()
 }
 

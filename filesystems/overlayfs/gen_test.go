@@ -134,3 +134,26 @@ func TestDirGen(t *testing.T) {
 		t.Error("Touch left the epoch unchanged")
 	}
 }
+
+type looseFS struct{ FileSystem }
+
+func (looseFS) LooseNames() bool { return true }
+
+// TestDirGenLooseLayer checks that when a layer reaches one directory by
+// several paths, a change through one spelling moves every directory's
+// version, so a walk through another spelling is not kept.
+func TestDirGenLooseLayer(t *testing.T) {
+	lower, top := memfs.NewMemFS(), memfs.NewMemFS()
+	if _, err := lower.Create(lower.Root(), "Dir", CreateSpec{Kind: Dir, Mode: 0o755}); err != nil {
+		t.Fatal(err)
+	}
+	ov := OverlayFS(lower, looseFS{top})
+	g := ov.(DirGenerational)
+	other := g.DirGen("dir")
+	if _, err := ov.Create(lookupPath(t, ov, "Dir"), "f", CreateSpec{Kind: Reg, Mode: 0o644}); err != nil {
+		t.Fatal(err)
+	}
+	if g.DirGen("dir") == other {
+		t.Fatal("a create through Dir left the version of dir")
+	}
+}

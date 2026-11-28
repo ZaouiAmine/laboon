@@ -95,6 +95,8 @@ func (d OwnedDir) Gen() uint64   { return d.gens.mut.Load() }
 func (d OwnedDir) Epoch() uint64 { return d.gens.epoch.Load() }
 func (OwnedDir) OwnsNames()      {}
 
+func (d OwnedDir) LooseNames() bool { return !d.gens.exact }
+
 func (d OwnedDir) Touch() {
 	d.gens.epoch.Add(1)
 	d.gens.mut.Add(1)
@@ -120,6 +122,8 @@ func (f *HostDirFS) makingLock(p string) *sync.RWMutex {
 func NewHostDirFS(root string, h HostFS) *HostDirFS {
 	return &HostDirFS{root: root, h: h, meta: core.NewMetaStore()}
 }
+
+func (f *HostDirFS) LooseNames() bool { return !namesExact(f.root) }
 
 // Dir presents the host directory root as a confined, writable FileSystem backed
 // by the live sandbox host layer: symlink resolution stays inside the subtree

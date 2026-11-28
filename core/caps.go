@@ -44,6 +44,14 @@ type DirGenerational interface {
 	DirGen(dir string) uint64
 }
 
+// LooseNames is a FileSystem that tells whether its host may reach one
+// directory by several paths (a case- or normalization-insensitive volume), so
+// a change to a directory's names cannot be filed under the path it was made
+// through.
+type LooseNames interface {
+	LooseNames() bool
+}
+
 // OwnedNames is a Generational FileSystem whose names nothing but its own
 // methods changes (a run-private tmpfs), so its generation covers every change a
 // walk through it could see wherever it is mounted, and the resolver may cache a
