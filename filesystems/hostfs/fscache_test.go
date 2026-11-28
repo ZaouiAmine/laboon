@@ -67,6 +67,9 @@ func TestCacheForgetsRenamedUpper(t *testing.T) {
 // change through the cache makes it.
 func TestCacheCreateForgetsOnlyItsName(t *testing.T) {
 	c, upper := cacheSetup(t)
+	if !c.exact {
+		t.Skip("the host reaches an object of this temp directory by several paths")
+	}
 	a, b := filepath.Join(upper, "a"), filepath.Join(upper, "b")
 	for _, p := range []string{a, b} {
 		if _, err := c.hLstat(p); err == nil {
@@ -155,5 +158,68 @@ func TestCacheRenameDirCarriesNames(t *testing.T) {
 	}
 	if _, err := c.hLstat(to + "/x"); err != nil {
 		t.Fatalf("a name the rename carried is missing: %v", err)
+	}
+}
+
+// TestCacheInexactForgetsAll checks that over a layer whose host reaches one
+// object by several paths, a change through any path forgets every miss and
+// every identity: the path a change names may not be the one a cached answer
+// was filed under. A change beside the cache stands in for one through another
+// spelling of the same name.
+func TestCacheInexactForgetsAll(t *testing.T) {
+	c, upper := cacheSetup(t)
+	c.exact = false
+	a, b, x := filepath.Join(upper, "a"), filepath.Join(upper, "b"), filepath.Join(upper, "x")
+	if _, err := c.hLstat(b); err == nil {
+		t.Fatal("b exists before it is made")
+	}
+	if err := os.Mkdir(x, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.hLstatID(x); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(b, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.hMkdir(a, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.hLstat(b); err != nil {
+		t.Fatalf("a create kept another name's miss: %v", err)
+	}
+	if err := os.Remove(x); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.hUnlink(a, true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.hLstatID(x); err == nil {
+		t.Fatal("a removal kept another name's identity")
+	}
+}
+
+// TestCacheAliasedName checks a create through one spelling of a directory's
+// name ends a miss cached under another, on a host that reaches the directory
+// by both (a case-insensitive darwin directory).
+func TestCacheAliasedName(t *testing.T) {
+	c, upper := cacheSetup(t)
+	if err := os.Mkdir(filepath.Join(upper, "Dir"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(filepath.Join(upper, "dir")); err != nil {
+		t.Skip("the host tells the names Dir and dir apart")
+	}
+	cached := filepath.Join(upper, "Dir", "f")
+	if _, err := c.hLstat(cached); err == nil {
+		t.Fatal("f exists before it is made")
+	}
+	f, err := c.hOpen(filepath.Join(upper, "dir", "f"), os.O_CREATE|os.O_WRONLY, 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+	if _, err := c.hLstat(cached); err != nil {
+		t.Fatalf("a create through another spelling kept the miss: %v", err)
 	}
 }

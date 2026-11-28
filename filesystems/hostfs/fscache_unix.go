@@ -17,9 +17,10 @@ import (
 // makes one of them, and a path below a missing directory is missing too, and
 // so is what a lookup reads of a path found there (its kind and inode) until a
 // change removes or replaces it. A change the cache cannot place (a rename of a
-// directory, a write to the layer from outside it) forgets the whole upper
-// layer. Without a root, guest paths are host paths anyone may change, and
-// nothing is cached.
+// directory, a write to the layer from outside it, any change to a layer whose
+// host reaches one object by several paths) forgets the whole upper layer.
+// Without a root, guest paths are host paths anyone may change, and nothing is
+// cached.
 type CachedFS struct {
 	HostFS
 	lower, upper string   // layer roots with a trailing separator, "" if none
@@ -31,6 +32,7 @@ type CachedFS struct {
 	absent map[string]bool        // upper paths that did not exist
 	ids    map[string]os.FileInfo // upper paths found, for a lookup
 	gen    uint64                 // upper layer changes; a lookup that raced one is not kept
+	exact  bool                   // the upper layer reaches each object by one path only
 }
 
 type lstatResult struct {
@@ -54,6 +56,7 @@ func newCachedFS(h HostFS, rootAbs, upperAbs string) HostFS {
 	c.lower = withSep(rootAbs)
 	if upperAbs != "" {
 		c.upper = withSep(upperAbs)
+		c.exact = namesExact(upperAbs)
 	}
 	if d := os.TempDir(); d != "" {
 		c.own = append(c.own, withSep(d))
@@ -218,6 +221,10 @@ func (c *CachedFS) Changed() {
 // made forgets that p was missing, once a change that may have made it is
 // done; what is below it, missing before, still is.
 func (c *CachedFS) made(p string) {
+	if !c.exact {
+		c.Changed()
+		return
+	}
 	c.mu.Lock()
 	c.gen++
 	delete(c.absent, p)
@@ -226,6 +233,10 @@ func (c *CachedFS) made(p string) {
 
 // gone forgets the identity found at p, once a change that removed it is done.
 func (c *CachedFS) gone(p string) {
+	if !c.exact {
+		c.Changed()
+		return
+	}
 	c.mu.Lock()
 	c.gen++
 	delete(c.ids, p)
@@ -264,14 +275,18 @@ func (c *CachedFS) hMksock(p string, perm uint32) error {
 // directory, so moving one forgets the whole upper layer.
 func (c *CachedFS) hRename(from, to string, exchange bool) error {
 	err := c.HostFS.hRename(from, to, exchange)
+	if err != nil || !c.exact {
+		c.Changed()
+		return err
+	}
 	moved := []string{to}
 	if exchange {
 		moved = append(moved, from)
 	}
 	for _, p := range moved {
-		if fi, lerr := c.HostFS.hLstat(p); err != nil || lerr != nil || fi.IsDir() {
+		if fi, lerr := c.HostFS.hLstat(p); lerr != nil || fi.IsDir() {
 			c.Changed()
-			return err
+			return nil
 		}
 	}
 	c.mu.Lock()
@@ -280,7 +295,7 @@ func (c *CachedFS) hRename(from, to string, exchange bool) error {
 	delete(c.ids, to)
 	delete(c.absent, to)
 	c.mu.Unlock()
-	return err
+	return nil
 }
 
 func (c *CachedFS) hUnlink(p string, dir bool) error {

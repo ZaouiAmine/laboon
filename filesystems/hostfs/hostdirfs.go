@@ -42,9 +42,13 @@ type HostDirFS struct {
 }
 
 // dirGens versions an owned tree's names: one counter per directory path hash,
-// bumped once a change to the names in that directory is done.
+// bumped once a change to the names in that directory is done. Where the host
+// reaches one directory by several paths (exact unset), a change cannot be
+// filed under every path that reaches its directory, and each directory's
+// version is the whole tree's.
 type dirGens struct {
 	epoch, mut atomic.Uint64
+	exact      bool
 	dirs       [1024]atomic.Uint64
 }
 
@@ -63,8 +67,10 @@ func (f *HostDirFS) changed(dirs ...string) {
 	if f.gens == nil {
 		return
 	}
-	for _, d := range dirs {
-		f.gens.dirs[dirHash(d)].Add(1)
+	if f.gens.exact {
+		for _, d := range dirs {
+			f.gens.dirs[dirHash(d)].Add(1)
+		}
 	}
 	f.gens.mut.Add(1)
 }
@@ -76,10 +82,12 @@ type OwnedDir struct{ *HostDirFS }
 
 // NewOwnedDir is a confined, writable OwnedDir rooted at the host directory
 // root, which must hold no symlink in its own path.
-func NewOwnedDir(root string) OwnedDir {
+func NewOwnedDir(root string) OwnedDir { return newOwnedDir(root, namesExact(root)) }
+
+func newOwnedDir(root string, exact bool) OwnedDir {
 	d := NewHostDirFS(root, NewRawHostFS(root))
 	d.SetConfine(true)
-	d.gens = new(dirGens)
+	d.gens = &dirGens{exact: exact}
 	return OwnedDir{d}
 }
 
@@ -94,7 +102,12 @@ func (d OwnedDir) Touch() {
 
 // DirGen is the version of the names in dir, a path from the root ("" or "/"
 // for the root).
-func (d OwnedDir) DirGen(dir string) uint64 { return d.gens.dirs[dirHash(dir)].Load() }
+func (d OwnedDir) DirGen(dir string) uint64 {
+	if !d.gens.exact {
+		return d.gens.mut.Load()
+	}
+	return d.gens.dirs[dirHash(dir)].Load()
+}
 
 func (f *HostDirFS) makingLock(p string) *sync.RWMutex {
 	h := uint32(2166136261)
