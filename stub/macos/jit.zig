@@ -50,6 +50,11 @@ fn setWrite(w: bool) void {
     write_mode = w;
 }
 
+// writing reports whether this thread is in write mode.
+pub fn writing() bool {
+    return write_mode;
+}
+
 // initThread puts a new guest thread in execute mode, the state the fault
 // handler assumes it starts from.
 pub fn initThread() void {
@@ -166,6 +171,8 @@ fn unjit(page: u64, prot: c_int) bool {
 // an ordinary mapping, so the range is copied aside, unmapped, and mapped again
 // as MAP_JIT at the same address (MAP_FIXED is not allowed with MAP_JIT, so the
 // address is a hint that must be honoured), then its contents are restored.
+// It runs only once they are: another thread's fetch from it meanwhile faults,
+// where it would run the fresh mapping's zeros.
 fn mprotectRWX(addr: u64, len: u64) u64 {
     const p: *anyopaque = @ptrFromInt(addr);
     if (mprotect(p, len, PROT_RWX) == 0) return 0; // already a JIT region
@@ -178,17 +185,15 @@ fn mprotectRWX(addr: u64, len: u64) u64 {
     const dst: [*]u8 = @ptrCast(tmp);
     @memcpy(dst[0..len], src[0..len]);
     _ = munmap(p, len);
-    const j = mmap(p, len, PROT_RWX, MAP_PRIVATE | MAP_ANON | MAP_JIT, -1, 0);
+    const j = mmap(p, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_JIT, -1, 0);
     if (j == null or @intFromPtr(j) == MAP_FAILED) return neg(ENOMEM);
     if (j != p) {
         _ = munmap(j.?, len); // another thread took the range in between
         return neg(ENOMEM);
     }
-    const was = write_mode;
-    setWrite(true);
     const out: [*]u8 = @ptrFromInt(addr);
     @memcpy(out[0..len], dst[0..len]);
-    setWrite(was);
+    if (mprotect(p, len, PROT_RWX) != 0) return neg(ENOMEM);
     return 0;
 }
 

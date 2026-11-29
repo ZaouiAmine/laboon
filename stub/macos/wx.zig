@@ -622,9 +622,10 @@ pub fn fault(esr: u32, far: u64, pc: u64, st: *Step) Verdict {
         }
     }
     const i = find(page) orelse {
-        // A page selfWrite made MAP_JIT is unmapped while it is mapped again:
-        // an access then was made too early.
-        if (fsc == 0x04 and jitted.contains(page)) return .handled;
+        // A page selfWrite made MAP_JIT is unmapped while it is mapped again,
+        // and runs only once its bytes are back: an access then, or a fetch
+        // a thread in execute mode made then, was made too early.
+        if (jitted.contains(page) and (fsc == 0x04 or (ec == 0x20 and !jit.writing()))) return .handled;
         // A write to a shared page frozen for a hot one, which another thread
         // thawed meanwhile: the host never maps a shared page executable, so
         // one writable now refused the write only while frozen, or as another
