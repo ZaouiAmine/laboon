@@ -59,16 +59,20 @@ func (pt *ptimer) disarm() {
 	pt.next = time.Time{}
 }
 
-// drain waits until no expiry from before the last disarm is still sending
-// its signal, as Linux cancels a timer only once its running expiry is done:
-// once setitimer or timer_settime returns, the old setting sends nothing.
-// The caller holds sr.mu.
-func (pt *ptimer) drain() {
+// stop disarms pt and waits until no expiry of an earlier setting is still
+// sending its signal, as Linux cancels a timer only once its running expiry
+// is done: once setitimer, timer_settime or timer_delete returns, the old
+// setting sends nothing. Waiting releases sr.mu, and another thread may arm
+// pt meanwhile, so it disarms again after each wait: the setting that waited
+// replaces that one, as the later call does on Linux. The caller holds sr.mu.
+func (pt *ptimer) stop() {
+	pt.disarm()
 	for pt.sending > 0 {
 		if pt.idle == nil {
 			pt.idle = sync.NewCond(&pt.sr.mu)
 		}
 		pt.idle.Wait()
+		pt.disarm()
 	}
 }
 
@@ -83,8 +87,7 @@ func (pt *ptimer) sent() {
 // arm starts pt to fire after d and then every interval (0: once); d <= 0
 // with no interval disarms it. The caller holds sr.mu.
 func (pt *ptimer) arm(d, interval time.Duration, disarm bool) {
-	pt.disarm()
-	pt.drain()
+	pt.stop()
 	pt.interval = interval
 	pt.overrun, pt.consumed = 0, 0
 	if disarm {
@@ -369,9 +372,29 @@ func (g *dguest) timerDelete(id int) bool {
 	if p == nil || p.timers[id] == nil {
 		return false
 	}
-	p.timers[id].disarm()
-	p.timers[id].drain()
-	delete(p.timers, id)
+	return p.timers[id].remove()
+}
+
+// settime re-arms POSIX timer pt, as arm does. It reports false when another
+// thread deleted pt while it waited for an expiry's send. The caller holds
+// sr.mu.
+func (pt *ptimer) settime(d, interval time.Duration, disarm bool) bool {
+	pt.stop()
+	if pt.p.timers[pt.id] != pt {
+		return false
+	}
+	pt.arm(d, interval, disarm)
+	return true
+}
+
+// remove deletes POSIX timer pt. It reports false when another thread deleted
+// it first. The caller holds sr.mu.
+func (pt *ptimer) remove() bool {
+	pt.stop()
+	if pt.p.timers[pt.id] != pt {
+		return false
+	}
+	delete(pt.p.timers, pt.id)
 	return true
 }
 
@@ -405,7 +428,10 @@ func sysTimerSettime(g *dguest, a [6]uint64) int64 {
 		}
 	}
 	old := putPair(pt.interval, pt.remaining(), false)
-	pt.arm(value, interval, disarm)
+	if !pt.settime(value, interval, disarm) {
+		sr.mu.Unlock()
+		return sErr(lxEINVAL)
+	}
 	sr.mu.Unlock()
 	if a[3] != 0 {
 		if err := g.writeMem(a[3], old); err != nil {
