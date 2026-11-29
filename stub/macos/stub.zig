@@ -2115,8 +2115,10 @@ fn loadElf(src: ElfSrc, sites: []const u32, hint: u64, fixed: bool, isl: *Island
     // straddle is normal; protecting segments independently let a later r--
     // segment drop exec from the shared page (then a never-yet-run instruction
     // there, like _fini at exit, faulted -- only once the process had threads,
-    // as Rosetta tolerates running a non-exec page single-threaded). The island
-    // area after the image is R+X.
+    // as Rosetta tolerates running a non-exec page single-threaded). A page
+    // where code meets writable data -- arm64 segments linked for 4 KiB pages
+    // on a 16 KiB host -- needs read+write+execute, which Darwin gives only a
+    // MAP_JIT page (jit.zig). The island area after the image is R+X.
     const npages: usize = @intCast(imageLen / PAGE);
     const protmap = std.heap.page_allocator.alloc(u8, npages) catch _exit(6);
     defer std.heap.page_allocator.free(protmap);
@@ -2143,7 +2145,11 @@ fn loadElf(src: ElfSrc, sites: []const u32, hint: u64, fixed: bool, isl: *Island
         }
         var run = pg + 1;
         while (run < npages and protmap[run] == protmap[pg]) run += 1;
-        if (mprotect(@ptrFromInt(rb + pg * PAGE), (run - pg) * PAGE, @intCast(protmap[pg])) != 0) _exit(6);
+        const a = rb + pg * PAGE;
+        const len = (run - pg) * PAGE;
+        if (protmap[pg] == 7) {
+            if (jit.protect(a, len, 7) != 0) _exit(6);
+        } else if (mprotect(@ptrFromInt(a), len, @intCast(protmap[pg])) != 0) _exit(6);
         pg = run;
     }
     if (!near and mprotect(@ptrFromInt(rb + imageLen), ISLAND_CAP, PROT_READ | PROT_EXEC) != 0) _exit(6);
