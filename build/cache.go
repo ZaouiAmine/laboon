@@ -24,13 +24,18 @@ type Cache interface {
 	Put(key string, layer v1.Layer) error
 }
 
-// stepKey chains a step's cache key from the previous key, the instruction and
-// any extra content (the copied files' hash for COPY/ADD). Chaining means a
-// change to any earlier step, or to this instruction, cascades to a miss here
-// and in every step after it, as a layer cache must.
+// cacheFormat names how a build runs its steps. Bump it whenever that changes
+// what a step writes for the same instruction chain (v2: RUN runs as the
+// stage's USER with its HOME), so layers an older build cached miss.
+var cacheFormat = "laboon-build-v2"
+
+// stepKey chains a step's cache key from the cache format, the previous key,
+// the instruction and any extra content (the copied files' hash for COPY/ADD).
+// Chaining means a change to any earlier step, or to this instruction, cascades
+// to a miss here and in every step after it, as a layer cache must.
 func stepKey(prev string, in Instruction, content string) string {
 	h := sha256.New()
-	fmt.Fprintf(h, "%s\x00%s\x00%s", prev, canonicalInstr(in), content)
+	fmt.Fprintf(h, "%s\x00%s\x00%s\x00%s", cacheFormat, prev, canonicalInstr(in), content)
 	return hex.EncodeToString(h.Sum(nil))
 }
 

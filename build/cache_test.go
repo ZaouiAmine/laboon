@@ -83,3 +83,39 @@ RUN echo two > /b
 		t.Errorf("changed-step rebuild: hits=%d puts=%d, want 0 hits / 2 puts (cascade)", c.hits, c.puts)
 	}
 }
+
+// TestBuildCacheFormat checks that layers cached under an older cache format
+// (a laboon whose RUN ran steps differently, say as root before RUN honoured
+// USER) are not handed back: the same chain re-runs and re-caches its steps.
+func TestBuildCacheFormat(t *testing.T) {
+	ctx := context.Background()
+	if _, err := oci.Pull(ctx, "alpine:3.20", oci.Options{}); err != nil {
+		t.Fatalf("base image: %v", err)
+	}
+	df := `FROM alpine:3.20
+RUN adduser -D app
+USER app
+RUN id -u > /tmp/uid
+`
+	cur := cacheFormat
+	t.Cleanup(func() { cacheFormat = cur })
+	dc, err := NewDirCache(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := &countCache{inner: dc}
+	cacheFormat = "laboon-build-v1"
+	if _, err := Build(ctx, strings.NewReader(df), Options{Tag: "laboon-cache:fmt", Cache: c}); err != nil {
+		t.Fatal(err)
+	}
+	cacheFormat = cur
+	for _, want := range []struct{ hits, puts int }{{0, 2}, {2, 0}} {
+		c.hits, c.puts = 0, 0
+		if _, err := Build(ctx, strings.NewReader(df), Options{Tag: "laboon-cache:fmt", Cache: c}); err != nil {
+			t.Fatal(err)
+		}
+		if c.hits != want.hits || c.puts != want.puts {
+			t.Errorf("hits=%d puts=%d, want %d hits / %d puts", c.hits, c.puts, want.hits, want.puts)
+		}
+	}
+}
