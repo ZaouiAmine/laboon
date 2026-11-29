@@ -110,13 +110,17 @@ func (l *Layer) ApplyTo(root string) error {
 				}
 			}
 			if !fi.Mode().IsRegular() {
-				// A real special node the layer holds (a run's fifo): its kind is
-				// carried with the metadata, onto a placeholder, as Special makes;
-				// copying it would open it.
-				os.Remove(target)
-				if err := os.WriteFile(target, nil, 0o600); err != nil {
-					return err
+				// A real special node the layer holds (a run's fifo): copying it would
+				// open it, so it lands as a placeholder, as Special makes, whose kind
+				// the metadata carries.
+				if !linked {
+					os.Remove(target)
+					if err := os.WriteFile(target, nil, 0o600); err != nil {
+						return err
+					}
 				}
+				l.carrySpecial(dst, name, fi)
+				return nil
 			} else if !linked {
 				if err := copyFile(hp, target, fi.Mode().Perm()|0o600); err != nil {
 					return err
@@ -151,6 +155,26 @@ func (l *Layer) carryMeta(dst *Layer, name string) {
 	*dst.ov(cp) = o
 	dst.gc(cp)
 	dst.mu.Unlock()
+}
+
+// carrySpecial carries what l records for name, a real special node in l, onto
+// its placeholder in dst, taking the kind, number and mode from the node itself
+// when l records no special there.
+func (l *Layer) carrySpecial(dst *Layer, name string, fi os.FileInfo) {
+	l.carryMeta(dst, name)
+	dst.mu.Lock()
+	defer dst.mu.Unlock()
+	o := dst.ov(name)
+	if o.Special {
+		return
+	}
+	o.Special, o.Kind = true, HostKind(fi)
+	if st, ok := StatOf(fi); ok {
+		o.Rdev = st.Rdev()
+	}
+	if !o.HasMode {
+		o.Mode, o.HasMode = uint32(fi.Mode().Perm()), true
+	}
 }
 
 // applyOverrideMode restores a guest mode the host file could not carry (one
