@@ -785,6 +785,9 @@ func (g *wguest) loadELF(src imageSrc, dynBias uint64) (*wimage, error) {
 		case elf.PT_PHDR:
 			img.phdr = bias + p.Vaddr
 		case elf.PT_LOAD:
+			if p.Memsz == 0 {
+				continue
+			}
 			img.lo = min(img.lo, (bias+p.Vaddr)&^(pageSize-1))
 			img.hi = max(img.hi, alignUp(bias+p.Vaddr+p.Memsz))
 			if img.phdr == 0 && p.Off == 0 {
@@ -820,7 +823,7 @@ func (g *wguest) loadELF(src imageSrc, dynBias uint64) (*wimage, error) {
 	// writable segment, when no read-only one lies past it.
 	roEnd, wLo := uint64(0), img.hi
 	for _, p := range f.Progs {
-		if p.Type != elf.PT_LOAD {
+		if p.Type != elf.PT_LOAD || p.Memsz == 0 {
 			continue
 		}
 		if p.Flags&elf.PF_W != 0 {
