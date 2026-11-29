@@ -32,7 +32,7 @@ func guestPath(t testing.TB, name string) string {
 	if dir := os.Getenv("LC_GUEST_DIR"); dir != "" {
 		exe := filepath.Join(dir, name)
 		if _, err := os.Stat(exe); err != nil {
-			t.Fatalf("guest %s is not staged in LC_GUEST_DIR=%s (scripts/guests.sh)", name, dir)
+			notStaged(t, dir, "guest "+name)
 		}
 		return exe
 	}
@@ -64,6 +64,18 @@ func guestPath(t testing.TB, name string) string {
 	return exe
 }
 
+// notStaged fails t for what missing from the staged guest directory dir,
+// naming the commit scripts/guests.sh staged it from (its STAGED file): a
+// guest added since then is missing until the directory is restaged.
+func notStaged(t testing.TB, dir, what string) {
+	t.Helper()
+	from := "an unrecorded commit"
+	if b, err := os.ReadFile(filepath.Join(dir, "STAGED")); err == nil {
+		from = strings.Join(strings.Fields(string(b)), " ")
+	}
+	t.Fatalf("%s is not staged in LC_GUEST_DIR=%s, staged from %s: restage it with scripts/guests.sh", what, dir, from)
+}
+
 // zigCC returns a zig binary for building musl guests, or "" if none.
 func zigCC() string {
 	for _, z := range []string{os.Getenv("ZIG"), "zig", "/tmp/zig-linux-x86_64-0.13.0/zig", os.ExpandEnv("$HOME/zig-0.13.0/zig")} {
@@ -83,7 +95,7 @@ func goGuest(t *testing.T, src, mode string) string {
 	if dir := os.Getenv("LC_GUEST_DIR"); dir != "" {
 		exe := filepath.Join(dir, name)
 		if _, err := os.Stat(exe); err != nil {
-			t.Fatalf("guest %s is not staged in LC_GUEST_DIR=%s (scripts/guests.sh)", name, dir)
+			notStaged(t, dir, "guest "+name)
 		}
 		return exe
 	}
@@ -348,7 +360,7 @@ func dynRoot(t *testing.T) string {
 	root := t.TempDir()
 	if dir := os.Getenv("LC_GUEST_DIR"); dir != "" {
 		if err := os.CopyFS(root, os.DirFS(filepath.Join(dir, "dynroot"))); err != nil {
-			t.Fatalf("dynroot is not staged in LC_GUEST_DIR=%s (scripts/guests.sh): %v", dir, err)
+			notStaged(t, dir, fmt.Sprintf("dynroot (%v)", err))
 		}
 		return root
 	}

@@ -108,7 +108,7 @@ func m5Guests(t *testing.T) map[string][]byte {
 	for at, n := range files {
 		b, err := os.ReadFile(filepath.Join(dir, n))
 		if err != nil {
-			t.Fatalf("%s is not staged (scripts/guests.sh): %v", n, err)
+			notStaged(t, dir, n+" ("+err.Error()+")")
 		}
 		out[at] = b
 	}
