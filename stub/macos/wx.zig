@@ -525,7 +525,7 @@ fn run(page: u64, pc: u64) bool {
     running.ensureUnusedCapacity(gpa, 1) catch return fail(page, p);
     traps.ensureUnusedCapacity(gpa, n) catch return fail(page, p);
     var placed: u32 = 0;
-    if (n > 0) {
+    if (n > 0 and !mem.raw_svc) {
         const tmp = alias(page) orelse return fail(page, p);
         for (sc[0..n]) |off| {
             if ((!X86 and off % 4 != 0) or off + SITE > PAGE) continue;
