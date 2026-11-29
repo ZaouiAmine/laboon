@@ -103,5 +103,5 @@ func TestMknodRdevImage(t *testing.T) {
 	if err := l2.ApplyTo(merged); err != nil {
 		t.Fatal(err)
 	}
-	run(merged, upper2, "/img/full:c:1:7", "/img/loop3:b:7:3", "/img/fuse:c:10:229", "/img/fifo:p:0:0")
+	run(merged, upper2, "/img/full:c:1:7", "/img/loop3:b:7:3", "/img/fuse:c:10:229", "/img/fifo:p:0:0", "/img/reg:r:0:0")
 }

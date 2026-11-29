@@ -261,12 +261,16 @@ func (g *dguest) vfFstat(d *dfile) (lxStat, lxErrno) {
 			return lxStat{}, osErrno(err)
 		}
 		st = nodeStat(a, d.vn.ID())
-	} else { // a host file: fstat of the open handle, its identity the host inode's
+	} else { // a host file: fstat of the open handle, its identity the node's (the overlay's, kept across copy-up)
 		info, err := d.vf.Stat()
 		if err != nil {
 			return lxStat{}, osErrno(err)
 		}
-		st = nodeStat(info.Attr(), info.ID())
+		id := info.ID()
+		if d.vn != nil {
+			id = d.vn.ID()
+		}
+		st = nodeStat(info.Attr(), id)
 	}
 	if sb := d.shared(); sb != nil { // the live size, which may lead the backend
 		st.size = sb.size0()

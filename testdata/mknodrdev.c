@@ -17,10 +17,10 @@
 static int bad;
 
 static void want(const char *what, const char *p, unsigned mode, dev_t rdev, int blk, unsigned ma, unsigned mi) {
-	int okType = blk == 2 ? S_ISFIFO(mode) : blk ? S_ISBLK(mode) : S_ISCHR(mode);
+	int okType = blk == 3 ? S_ISREG(mode) : blk == 2 ? S_ISFIFO(mode) : blk ? S_ISBLK(mode) : S_ISCHR(mode);
 	if (!okType || rdev != makedev(ma, mi)) {
 		printf("BAD %s %s: mode=%o rdev=%u:%u want %s %u:%u\n", what, p, mode,
-			major(rdev), minor(rdev), blk == 2 ? "fifo" : blk ? "blk" : "chr", ma, mi);
+			major(rdev), minor(rdev), blk == 3 ? "reg" : blk == 2 ? "fifo" : blk ? "blk" : "chr", ma, mi);
 		bad++;
 	}
 }
@@ -158,6 +158,9 @@ int main(int argc, char **argv) {
 		mk("/img/loop3", 1, 7, 3);
 		mk("/img/fuse", 0, 10, 229);
 		if (mkfifo("/img/fifo", 0640) != 0) { printf("BAD mkfifo: %s\n", strerror(errno)); bad++; }
+		int rf = open("/img/reg", O_CREAT | O_WRONLY, 0640);
+		if (rf < 0 || write(rf, "x", 1) != 1) { printf("BAD create /img/reg: %s\n", strerror(errno)); bad++; }
+		close(rf);
 		if (bad) return 3;
 		printf("MKNODRDEV-OK\n");
 		return 0;
@@ -172,7 +175,7 @@ int main(int argc, char **argv) {
 		char p[256], k;
 		unsigned ma, mi;
 		if (sscanf(argv[i], "%255[^:]:%c:%u:%u", p, &k, &ma, &mi) != 4) { printf("BAD arg %s\n", argv[i]); return 2; }
-		int blk = k == 'p' ? 2 : k == 'b';
+		int blk = k == 'r' ? 3 : k == 'p' ? 2 : k == 'b';
 		byName(p, blk, ma, mi);
 		struct stat st;
 		if (stat(p, &st) == 0 && (st.st_mode & 07777) != 0640) { printf("BAD image %s: mode %o, want 0640\n", p, st.st_mode & 07777); bad++; }
