@@ -27,7 +27,7 @@ type Cache interface {
 // cacheFormat names how a build runs its steps. Bump it whenever that changes
 // what a step writes for the same instruction chain (v2: RUN runs as the
 // stage's USER with its HOME), so layers an older build cached miss.
-var cacheFormat = "laboon-build-v2"
+const cacheFormat = "laboon-build-v2"
 
 // stepKey chains a step's cache key from the cache format, the previous key,
 // the instruction and any extra content (the copied files' hash for COPY/ADD).
