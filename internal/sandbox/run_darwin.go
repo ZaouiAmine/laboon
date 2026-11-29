@@ -1000,9 +1000,16 @@ func signedHvfStub() (string, error) { return signAdhoc(macstub.HvfBinary, "hvfs
 // space (see the non-PIE wall), so it runs in a VM via the HVF stub instead.
 const pageZeroSize = 4 << 30
 
-// needsHvf reports whether the guest at elfPath is a non-PIE low-linked ET_EXEC
-// that the native (map-and-rewrite) stub cannot load. A PIE (ET_DYN) or a
-// high-linked ET_EXEC loads fine the native way and returns false.
+// hostPage is the arm64 host's page. A PIE whose segments are laid out for
+// smaller pages (p_vaddr and p_offset not congruent modulo it) cannot be mapped
+// file-backed at it, nor protected per segment, so it runs in the VM, whose
+// pages are Linux's 4 KiB.
+const hostPage = 16 << 10
+
+// needsHvf reports whether the arm64 guest at elfPath must run in the VM: a
+// non-PIE low-linked ET_EXEC, which the native (map-and-rewrite) stub cannot
+// load, or a PIE linked for 4 KiB pages. Any other PIE, or a high-linked
+// ET_EXEC, loads the native way and returns false.
 func needsHvf(elfPath string) bool {
 	f, err := elf.Open(elfPath)
 	if err != nil {
@@ -1012,11 +1019,14 @@ func needsHvf(elfPath string) bool {
 	if f.Machine == elf.EM_X86_64 {
 		return false // the x86-64 stub maps and rewrites the guest; there is no HVF backend for it
 	}
-	if f.Type != elf.ET_EXEC {
-		return false
-	}
 	for _, p := range f.Progs {
-		if p.Type == elf.PT_LOAD && p.Vaddr < pageZeroSize {
+		if p.Type != elf.PT_LOAD {
+			continue
+		}
+		if f.Type == elf.ET_EXEC && p.Vaddr < pageZeroSize {
+			return true
+		}
+		if f.Type == elf.ET_DYN && (p.Vaddr-p.Off)%hostPage != 0 {
 			return true
 		}
 	}
