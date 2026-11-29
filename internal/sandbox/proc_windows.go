@@ -638,10 +638,8 @@ func endWinProcess(child *dguest, code int, err error) {
 		return
 	}
 	shared := child.sharedStub()
-	if errors.Is(err, errExited) && fs.sigs().killedBy(child.tgid) == 0 && child.mp.w != nil && child.mp.w.sp != nil {
-		var st uint32
-		windows.GetExitCodeProcess(child.mp.w.sp.proc, &st)
-		child.mp.w.tracef("[lc] [%d] stub ended without an exit: status %#x\n", child.pid, st)
+	if errors.Is(err, errExited) && fs.sigs().killedBy(child.tgid) == 0 {
+		child.faultDied()
 	}
 	fs.childDone(child, code, err)
 	if !shared && child.mp.w != nil && child.mp.w.sp != nil {

@@ -31,6 +31,7 @@ const (
 	lxPidfdGetfd  = 438
 	lxSigchld     = 17
 	lxSigkill     = 9
+	lxSigsegv     = 11
 	lxSigcont     = 18
 	lxCloneThread = 0x10000
 	lxCloneVfork  = 0x4000

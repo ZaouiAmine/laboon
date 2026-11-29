@@ -704,13 +704,19 @@ func (sr *sigRun) killedBy(tgid int) int {
 // sigDie handles the stub's report that sig's default action ends the process.
 func (g *dguest) sigDie(sig int) int {
 	g.ptraceEvent(ptraceEventExit, uint64(sig))
+	g.diedOf(sig)
+	return -sig
+}
+
+// diedOf records that g's process died of sig, unless a signal already
+// ended it, as for a fault the host could not deliver.
+func (g *dguest) diedOf(sig int) {
 	sr := g.sigs()
 	sr.mu.Lock()
 	if p := sr.procs[g.tgid]; p != nil && p.killedBy == 0 {
 		p.killedBy = sig
 	}
 	sr.mu.Unlock()
-	return -sig
 }
 
 func (g *dguest) sigStopSelf(sig int) {

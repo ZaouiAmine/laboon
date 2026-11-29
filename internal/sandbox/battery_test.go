@@ -111,8 +111,9 @@ func TestMemtest(t *testing.T) {
 	}
 }
 
-// TestFault: a guest fault ends the guest as killed by the signal, and on
-// arm64 a junk x18 survives a syscall and a trapped mrs (testdata/fault.c).
+// TestFault: a guest fault ends the guest as killed by the signal, also with
+// its stack pointer in a read-only page, and on arm64 a junk x18 survives a
+// syscall and a trapped mrs (testdata/fault.c).
 func TestFault(t *testing.T) {
 	root, prog := guestRoot(t, "fault")
 	cases := []struct {
@@ -122,6 +123,8 @@ func TestFault(t *testing.T) {
 	}{
 		{"segv", 128 + 11, ""},
 		{"ill", 128 + 4, ""},
+		{"rosegv", 128 + 11, ""},
+		{"roill", 128 + 4, ""},
 	}
 	if runtime.GOARCH == "arm64" {
 		cases = append(cases, struct {

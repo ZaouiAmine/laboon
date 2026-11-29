@@ -205,6 +205,9 @@ func Run(ctx context.Context, prog string, cfg Config) (int, error) {
 		return 0, perr
 	}
 	if errors.Is(err, errExited) {
+		if sr.killedBy(1) == 0 {
+			dg.faultDied()
+		}
 		if k := sr.killedBy(1); k != 0 {
 			return 128 + k, nil // the guest died of a signal
 		}
@@ -532,6 +535,47 @@ func (g *wguest) stubDied(err error) error {
 		return ErrKilled // the syscall backstop killed the guest for a stray syscall
 	}
 	return fmt.Errorf("stub exited unexpectedly: status %#x", code)
+}
+
+// faultSig is the signal of the fault whose exception code the host ended a
+// stub with, which it does when it cannot deliver the exception: when its
+// frame cannot be written below the thread's stack pointer. Linux writes no
+// frame for a fault's default action, so the fault's own signal ends the
+// process there. It is 0 for any other code.
+func faultSig(code uint32) int {
+	switch code {
+	case 0xC0000005, // access violation
+		0xC000008C, // array bounds exceeded
+		0xC0000096, // privileged instruction
+		0xC00000FD: // stack overflow
+		return lxSigsegv
+	case 0x80000002, 0xC0000006: // datatype misalignment, in-page error
+		return 7 // SIGBUS
+	case 0x80000003, 0x80000004: // breakpoint, single step
+		return 5 // SIGTRAP
+	case 0xC000001D: // illegal instruction
+		return 4 // SIGILL
+	case 0xC000008E, 0xC0000090, 0xC0000091, 0xC0000093, 0xC0000094, 0xC00002B4, 0xC00002B5:
+		return 8 // SIGFPE: float divide by zero, invalid, overflow, underflow; integer divide by zero; multiple faults, traps
+	}
+	return 0
+}
+
+// faultDied has g's process, whose stub ended without an exit, die of the
+// fault the host ended the stub for, when it could not deliver it.
+func (g *dguest) faultDied() {
+	w := g.mp.w
+	if w == nil || w.sp == nil {
+		return
+	}
+	var code uint32
+	if windows.GetExitCodeProcess(w.sp.proc, &code) != nil {
+		return
+	}
+	w.tracef("[lc] [%d] stub ended without an exit: status %#x\n", g.pid, code)
+	if sig := faultSig(code); sig != 0 {
+		g.diedOf(sig)
+	}
 }
 
 type wimage struct {
