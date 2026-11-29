@@ -51,7 +51,7 @@ func TestHome(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(root, "etc"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	passwd := "root:x:0:0:root:/root:/bin/sh\napp:x:1000:1000::/home/app:/bin/sh\nshort:x:1001:1001\n"
+	passwd := "root:x:0:0:root:/root:/bin/sh\napp:x:1000:1000::/home/app:/bin/sh\nshort:x:1001:1001\nemp:x:1002:1002:::/bin/sh\n"
 	if err := os.WriteFile(filepath.Join(root, "etc/passwd"), []byte(passwd), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -63,7 +63,8 @@ func TestHome(t *testing.T) {
 		{"app:audio", "/home/app"},
 		{"1000", "/home/app"},
 		{"1000:5", "/home/app"},
-		{"1001", "/"}, // an entry with no home field
+		{"1001", ""},  // an entry with no home field
+		{"emp", ""},   // a named entry with an empty home field
 		{"4242", "/"}, // a numeric uid with no entry
 	} {
 		got, err := Home(root, c.spec)
@@ -75,9 +76,9 @@ func TestHome(t *testing.T) {
 		t.Error("Home(ghost): want an error for an unknown user")
 	}
 
-	// With no passwd file at all, root still gets /root and a uid gets /.
+	// With no passwd file at all, root and a uid both get /, as under docker.
 	empty := t.TempDir()
-	if got, err := Home(empty, ""); err != nil || got != "/root" {
+	if got, err := Home(empty, ""); err != nil || got != "/" {
 		t.Errorf("Home without passwd, root = %q, %v", got, err)
 	}
 	if got, err := Home(empty, "7"); err != nil || got != "/" {
@@ -99,7 +100,7 @@ func TestPasswdConfined(t *testing.T) {
 	if err := os.Symlink(filepath.Join(host, "passwd"), filepath.Join(root, "etc/passwd")); err != nil {
 		t.Fatal(err)
 	}
-	if got, err := Home(root, ""); err != nil || got != "/root" {
-		t.Errorf("Home through a planted host link = %q, %v; want /root", got, err)
+	if got, err := Home(root, ""); err != nil || got != "/" {
+		t.Errorf("Home through a planted host link = %q, %v; want /", got, err)
 	}
 }

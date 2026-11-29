@@ -61,28 +61,27 @@ func Resolve(root, spec string) (*sandbox.UserID, error) {
 	return u, nil
 }
 
-// Home is the home directory of the user spec names, from its /etc/passwd
-// entry (by name, or by uid for a numeric user), the HOME docker's RUN gets
-// when the environment sets none. A user with no entry gets "/", except root,
-// which gets "/root". A named user with no entry is an error, as it is for
+// Home is the HOME docker's RUN gets when the environment sets none: the home
+// field of the user's /etc/passwd entry (by name, or by uid for a numeric user
+// or the default root user), even when that field is empty. A user with no
+// entry gets "/", and a named user with no entry is an error, as it is for
 // Resolve.
 func Home(root, spec string) (string, error) {
 	userPart, _, _ := strings.Cut(strings.TrimSpace(spec), ":")
-	if userPart == "" {
-		userPart = "root"
-	}
-	match := func(e passwdEnt) bool { return e.name == userPart }
+	var match func(passwdEnt) bool
 	uid, numErr := strconv.ParseUint(userPart, 10, 32)
-	if numErr == nil {
-		match = func(e passwdEnt) bool { return uint64(e.uid) == uid }
+	switch {
+	case userPart == "":
+		match = func(e passwdEnt) bool { return e.uid == 0 }
+	case numErr == nil:
+		match = func(e passwdEnt) bool { return e.name == userPart || uint64(e.uid) == uid }
+	default:
+		match = func(e passwdEnt) bool { return e.name == userPart }
 	}
-	if pw, ok := open(root).passwd(match); ok && pw.home != "" {
+	if pw, ok := open(root).passwd(match); ok {
 		return pw.home, nil
 	}
-	switch {
-	case userPart == "root" || numErr == nil && uid == 0:
-		return "/root", nil
-	case numErr != nil:
+	if userPart != "" && numErr != nil {
 		return "", &userError{spec, "no such user " + userPart}
 	}
 	return "/", nil
