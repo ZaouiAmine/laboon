@@ -35,24 +35,27 @@ const RAM_LEN: usize = 0x8_0000_0000;
 const STACK_TOP: u64 = 0x3FC0_0000; // just below the L3 page tables (vmm.zig L3_BASE)
 const STACK_LEN: u64 = STACK_TOP - vmm.MMAP_TOP;
 
-// Layout is where an exec places what Linux's ASLR moves (the program, an
-// ET_EXEC, stays at its link address): the stack's top, with the small-mmap
-// region below it; the break's distance past the program; the interpreter; and
-// the top of the extended mmap window. drawLayout draws it anew at each exec; a
-// fork child takes the parent's. The ranges are narrower than Linux's (64 MiB
-// for the stack, 32 MiB for the break, 4 GiB for the interpreter and the mmap
-// top) to fit the first-GiB arena and the extended window. Unrandomized
-// (ADDR_NO_RANDOMIZE) it is the fixed layout.
-const Layout = struct { stack_top: u64, brk_gap: u64, interp: u64, ext_top: u64 };
+// Layout is where an exec places what Linux's ASLR moves (an ET_EXEC stays at
+// its link address): the stack's top, with the small-mmap region below it; the
+// break's distance past the program; a PIE program's slide past PIE_BASE; the
+// interpreter; and the top of the extended mmap window. drawLayout draws it anew
+// at each exec; a fork child takes the parent's. The ranges are narrower than
+// Linux's (64 MiB for the stack, 32 MiB for the break, 256 MiB for a PIE, 4 GiB
+// for the interpreter and the mmap top) to fit the first-GiB arena and the
+// extended window. Unrandomized (ADDR_NO_RANDOMIZE) it is the fixed layout.
+const Layout = struct { stack_top: u64, brk_gap: u64, pie_slide: u64, interp: u64, ext_top: u64 };
+
+const BRK_GAP_MAX: u64 = (1 << 13) * 0x1000;
 
 extern "c" fn arc4random_uniform(upper: u32) u32;
 extern "c" fn arc4random_buf(buf: [*]u8, n: usize) void;
 
 fn drawLayout(norand: bool) Layout {
-    if (norand) return .{ .stack_top = STACK_TOP, .brk_gap = 0, .interp = vmm.INTERP_BASE, .ext_top = vmm.EXT_TOP };
+    if (norand) return .{ .stack_top = STACK_TOP, .brk_gap = 0, .pie_slide = 0, .interp = vmm.INTERP_BASE, .ext_top = vmm.EXT_TOP };
     return .{
         .stack_top = STACK_TOP - @as(u64, arc4random_uniform(1 << 14)) * 0x1000,
-        .brk_gap = @as(u64, arc4random_uniform(1 << 13)) * 0x1000,
+        .brk_gap = @as(u64, arc4random_uniform(BRK_GAP_MAX / 0x1000)) * 0x1000,
+        .pie_slide = @as(u64, arc4random_uniform(1 << 12)) * 0x10000,
         .interp = vmm.INTERP_BASE + @as(u64, arc4random_uniform(1 << 16)) * 0x10000,
         .ext_top = vmm.EXT_TOP - @as(u64, arc4random_uniform(1 << 16)) * 0x10000,
     };
@@ -98,31 +101,51 @@ const Loaded = struct { entry: u64, brk: u64, phdr: u64, phnum: u64, phent: u64 
 
 // loadGuestAt reads the ELF at path and copies each PT_LOAD into the guest RAM
 // at its p_vaddr, plus base for a PIE (the interpreter's base is above the
-// first-GiB arena); kind marks it the main program or the interpreter. Returns
-// the entry point
+// first-GiB arena) and as much of slide as leaves the image, and a break of
+// BRK_GAP_MAX, below limit; kind marks it the main program or the interpreter.
+// Returns the entry point
 // (also biased by base), the page-aligned end of the
 // loaded segments (the initial program break), and the in-memory address of the
 // program headers (for AT_PHDR -- musl reads them to find PT_TLS and size the
 // per-thread TLS block; without it a cloned thread's static TLS overlaps the
 // pthread struct's tsd[] and thread-local destructors corrupt it). bss (memsz
 // past filesz) is already zero: the RAM was zeroed and regions are never reused.
-fn loadGuestAt(ram: []u8, path: [*:0]const u8, base: u64, kind: u64) !Loaded {
+// An image that does not end below limit -- for the main program, the
+// first-GiB arena's stack, which the page tables and the vectors follow -- fits
+// no layout here and is refused.
+fn loadGuestAt(ram: []u8, path: [*:0]const u8, base: u64, slide: u64, limit: u64, kind: u64) !Loaded {
     const f = try std.fs.cwd().openFileZ(path, .{});
     defer f.close();
     const bytes = try f.readToEndAlloc(heap, 1 << 30);
+    if (bytes.len < @sizeOf(Ehdr)) return error.BadElf;
     const eh: *const Ehdr = @ptrCast(@alignCast(bytes.ptr));
+    if (eh.phoff > bytes.len or @as(u64, eh.phnum) * @sizeOf(Phdr) > bytes.len - eh.phoff) return error.BadElf;
     // A non-PIE ET_EXEC carries absolute p_vaddr: load it there (identity), base
-    // ignored. A PIE (ET_DYN) is position-independent: load it at base.
-    const b: u64 = if (eh.etype == ET_DYN) base else 0;
+    // ignored. A PIE (ET_DYN) is position-independent: load it at base, slid.
+    var b: u64 = 0;
+    var i: usize = 0;
+    if (eh.etype == ET_DYN) {
+        var span: u64 = 0;
+        while (i < eh.phnum) : (i += 1) {
+            const ph: *const Phdr = @ptrCast(@alignCast(bytes.ptr + eh.phoff + i * @sizeOf(Phdr)));
+            if (ph.ptype != PT_LOAD) continue;
+            span = @max(span, std.math.add(u64, ph.vaddr, ph.memsz) catch return error.BadElf);
+        }
+        if (span > limit or base > limit - span) return error.BadElf;
+        const room = (limit - span - base) -| BRK_GAP_MAX;
+        b = base + @min(slide, room & ~@as(u64, 0xffff));
+    }
     var brk: u64 = 0;
     var phdr: u64 = 0;
-    var i: usize = 0;
+    i = 0;
     while (i < eh.phnum) : (i += 1) {
         const ph: *const Phdr = @ptrCast(@alignCast(bytes.ptr + eh.phoff + i * @sizeOf(Phdr)));
         if (ph.ptype != PT_LOAD) continue;
+        const at = std.math.add(u64, b, ph.vaddr) catch return error.BadElf;
+        const end = std.math.add(u64, at, ph.memsz) catch return error.BadElf;
+        if (end > limit or ph.filesz > ph.memsz or ph.offset > bytes.len or ph.filesz > bytes.len - ph.offset) return error.BadElf;
         const n: usize = @intCast(ph.filesz);
-        @memcpy(ram[@intCast(b + ph.vaddr)..][0..n], bytes[@intCast(ph.offset)..][0..n]);
-        const end = b + ph.vaddr + ph.memsz;
+        @memcpy(ram[@intCast(at)..][0..n], bytes[@intCast(ph.offset)..][0..n]);
         // PF_X, PF_W, PF_R are PROT_EXEC, PROT_WRITE, PROT_READ backwards.
         const prot = (ph.flags & 1) << 2 | (ph.flags & 2) | (ph.flags & 4) >> 2;
         vmm.addMap((b + ph.vaddr) & ~@as(u64, 0xfff), (end + 0xfff) & ~@as(u64, 0xfff), prot, kind, false, ph.offset & ~@as(u64, 0xfff), 0);
@@ -394,7 +417,7 @@ pub fn main() void {
     const ch: *chan.Chan = @ptrCast(@alignCast(base + slot_off));
     const lay = drawLayout(ch.flags & chan.LAYOUT_NORAND != 0);
 
-    const ld = loadGuestAt(ram, guest_path, PIE_BASE, vmm.M_MAIN) catch _exit(1);
+    const ld = loadGuestAt(ram, guest_path, PIE_BASE, lay.pie_slide, lay.stack_top - STACK_LEN, vmm.M_MAIN) catch _exit(1);
     // A dynamically-linked guest names its interpreter (ld.so) in argv[3]: load
     // it at lay.interp and enter THERE with AT_BASE pointing ld.so at itself
     // (it relocates itself, maps the shared libraries via file-backed mmap,
@@ -403,7 +426,7 @@ pub fn main() void {
     var enter: u64 = ld.entry;
     var at_base: u64 = 0;
     if (argv.len > 3 and argv[3][0] != 0) {
-        const ldi = loadGuestAt(ram, argv[3], lay.interp, vmm.M_INTERP) catch _exit(1);
+        const ldi = loadGuestAt(ram, argv[3], lay.interp, 0, ram.len, vmm.M_INTERP) catch _exit(1);
         vmm.reserveInterp(ldi.brk);
         enter = ldi.entry;
         at_base = lay.interp;
