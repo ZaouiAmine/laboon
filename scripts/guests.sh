@@ -77,6 +77,9 @@ if has musl; then
 		zcc -shared -fPIC -Wl,-soname,libm5b.so -o "$out/libm5b.so" testdata/libm5b.c &&
 		zcc -pthread -o "$out/m5dyn" testdata/m5dyn.c -L"$out" -lm5 &&
 		zcc -o "$out/m5dlopen" testdata/m5dlopen.c -L"$out" -lm5b || failed="$failed m5"
+	# page4k dynamic too, with a library also linked for 4 KiB pages.
+	zcc -shared -fPIC -Wl,-z,max-page-size=4096 -Wl,-soname,libm5k.so -o "$out/libm5k.so" testdata/libm5.c &&
+		zcc -pthread -DM5 -fPIE -pie -Wl,-z,max-page-size=4096 -o "$out/page4kdyn" testdata/page4k.c -L"$out" -lm5k || failed="$failed page4kdyn"
 fi
 has go && for src in testdata/*.go testdata/*/main.go; do
 	name=$(basename "$src" .go)

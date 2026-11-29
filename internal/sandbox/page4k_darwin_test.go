@@ -10,6 +10,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/samyfodil/laboon/oci"
 )
 
 // TestPage4K runs a guest linked for 4 KiB pages (testdata/page4k.c). Its
@@ -25,6 +27,39 @@ func TestPage4K(t *testing.T) {
 	code, err := Run(ctx, exe, Config{Args: []string{exe}, RootFS: HostRoot(root), Stdout: &out, Stderr: &out})
 	if err != nil || code != 0 || !strings.Contains(out.String(), "pagesize=4096\n") || !strings.Contains(out.String(), "page4k fails=0") {
 		t.Fatalf("code=%d err=%v out=%q", code, err, out.String())
+	}
+}
+
+// TestPage4KDynamic runs page4k as a dynamic PIE in Alpine, linked for 4 KiB
+// pages with a library linked so too: ld-musl maps both at 4 KiB. A shell execs
+// into it, and it execs back out into the shell's busybox, linked for the
+// host's pages.
+func TestPage4KDynamic(t *testing.T) {
+	root := alpineRoot(t)
+	copyGuest(t, filepath.Join(root, "usr/lib/libm5k.so"), "libm5k.so")
+	copyGuest(t, filepath.Join(root, "bin/page4kdyn"), "page4kdyn")
+	code, out, errs := runIn(t, root, "/bin/sh", "sh", "-c", "/bin/page4kdyn /bin/echo back out; echo status $?")
+	if code != 0 || !strings.Contains(out, "pagesize=4096\n") || !strings.Contains(out, "page4k fails=0\nback out\nstatus 0\n") {
+		t.Fatalf("code=%d out=%q err=%q", code, out, errs)
+	}
+}
+
+// TestX64Dynamic runs Alpine's dynamically linked x86-64 busybox and apk,
+// whichever the host's architecture: an x86-64 guest sees 4 KiB pages, and
+// ld-musl maps its libraries at 4 KiB.
+func TestX64Dynamic(t *testing.T) {
+	f, err := os.Open(fetchPinned(t, alpinePins["amd64"][0]))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	root := t.TempDir()
+	if err := oci.Unpack(gunzip(t, f), root, 1<<30); err != nil {
+		t.Fatal(err)
+	}
+	code, out, errs := runIn(t, root, "/bin/busybox", "sh", "-c", "getconf PAGESIZE; apk --version")
+	if code != 0 || !strings.HasPrefix(out, "4096\napk-tools 2.14") || !strings.Contains(out, "x86_64") {
+		t.Fatalf("code=%d out=%q err=%q", code, out, errs)
 	}
 }
 

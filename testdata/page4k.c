@@ -4,7 +4,9 @@
 // 16 KiB page. It checks Linux's 4 KiB page semantics: the reported page size,
 // mprotect of one 4 KiB page inside a larger mapping (a store into it faults,
 // a store into its neighbour does not), and a thread and a fork child running
-// the same image.
+// the same image. With arguments it then execs them, out of the 4 KiB
+// program. Built with M5 it calls into libm5, a library linked for 4 KiB
+// pages too.
 #include <pthread.h>
 #include <setjmp.h>
 #include <signal.h>
@@ -12,6 +14,10 @@
 #include <sys/mman.h>
 #include <sys/wait.h>
 #include <unistd.h>
+
+#ifdef M5
+int m5_add(int, int);
+#endif
 
 static volatile int counter;
 static sigjmp_buf jb;
@@ -30,7 +36,7 @@ static void *bump(void *arg) {
 	return arg;
 }
 
-int main(void) {
+int main(int argc, char **argv) {
 	long ps = sysconf(_SC_PAGESIZE);
 	printf("pagesize=%ld\n", ps);
 	int fails = 0;
@@ -67,6 +73,13 @@ int main(void) {
 		fails++;
 	}
 
+#ifdef M5
+	if (m5_add(2, 3) != 5) {
+		printf("m5_add\n");
+		fails++;
+	}
+#endif
+
 	pid_t pid = fork();
 	if (pid == 0) {
 		counter++;
@@ -78,5 +91,11 @@ int main(void) {
 		fails++;
 	}
 	printf("page4k fails=%d\n", fails);
+	fflush(stdout);
+	if (fails == 0 && argc > 1) {
+		execv(argv[1], argv + 1);
+		printf("execv %s failed\n", argv[1]);
+		return 1;
+	}
 	return fails != 0;
 }
