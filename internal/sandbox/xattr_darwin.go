@@ -218,6 +218,9 @@ func (g *dguest) setxattr(gp string, d *dfile, name string, valAddr uint64, size
 	if flags&lxXattrReplace != 0 {
 		df |= unix.XATTR_REPLACE
 	}
+	if d != nil && d.roMount {
+		return sErr(lxEROFS)
+	}
 	user := strings.HasPrefix(name, "user.")
 	if fd, ok := g.inPlaceFd(d); ok {
 		mode, _, serr := d.hostStat()
@@ -232,6 +235,9 @@ func (g *dguest) setxattr(gp string, d *dfile, name string, valAddr uint64, size
 		loc, e := g.vns().Resolve(gp, false)
 		if e != nil {
 			return sErr(osErrno(e))
+		}
+		if core.IsReadOnly(loc.FS) {
+			return sErr(lxEROFS)
 		}
 		if k := loc.Node.Kind(); user && k != core.Reg && k != core.Dir {
 			return sErr(lxEPERM)
@@ -253,6 +259,9 @@ func (g *dguest) removexattr(gp string, d *dfile, name string) int64 {
 	if strings.HasPrefix(name, "system.") {
 		return sErr(lxENODATA)
 	}
+	if d != nil && d.roMount {
+		return sErr(lxEROFS)
+	}
 	var err error
 	if fd, ok := g.inPlaceFd(d); ok {
 		err = unix.Fremovexattr(fd, name)
@@ -260,6 +269,9 @@ func (g *dguest) removexattr(gp string, d *dfile, name string) int64 {
 		loc, e := g.vns().Resolve(gp, false)
 		if e != nil {
 			return sErr(osErrno(e))
+		}
+		if core.IsReadOnly(loc.FS) {
+			return sErr(lxEROFS)
 		}
 		xn, ok := loc.Node.(core.XattrNode)
 		if !ok {
