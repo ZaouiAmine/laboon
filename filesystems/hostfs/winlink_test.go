@@ -3,6 +3,8 @@ package hostfs
 import (
 	"os"
 	"path/filepath"
+	"runtime"
+	"slices"
 	"testing"
 
 	"github.com/samyfodil/laboon/core"
@@ -238,17 +240,59 @@ func TestSidecarIDs(t *testing.T) {
 		t.Error("a/missing: found")
 	}
 	l, ok := f.h.(idLister)
-	if !ok {
-		return
+	if ok != (runtime.GOOS == "windows") {
+		t.Fatalf("host backend lists ids: %v", ok)
 	}
-	listed := l.hIDs()
-	for _, p := range []string{"a", "a/b", "a/x", "a/b/y", "c", "c/z", "top"} {
-		n, err := f.node(p)
+	if ok {
+		listed := l.hIDs()
+		for _, p := range []string{"a", "a/b", "a/x", "a/b/y", "c", "c/z", "top"} {
+			n, err := f.node(p)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got, ok := listed(f.hp(p)); !ok || got != n.ID() {
+				t.Errorf("%q: listed %v, %v; node %v", p, got, ok, n.ID())
+			}
+		}
+	}
+
+	// A lister's answer is taken as given, and a name it does not answer for,
+	// or the root, is looked up.
+	marked := core.NodeID{Dev: 1<<63 | 1, Ino: 1<<63 | 2}
+	fake := &fakeLister{HostFS: f.h, ids: map[string]core.NodeID{f.hp("a/x"): marked}}
+	g := NewHostDirFS(f.root, fake)
+	g.SetConfine(true)
+	id = g.sidecarIDs()
+	if got, ok := id("/a/./x"); !ok || got != marked {
+		t.Errorf("a/x: id %v, %v; want the listed %v", got, ok, marked)
+	}
+	for _, p := range []string{"", "a", "a/b/y", "top"} {
+		n, err := g.node(p)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if got, ok := listed(f.hp(p)); !ok || got != n.ID() {
-			t.Errorf("%q: listed %v, %v; node %v", p, got, ok, n.ID())
+		if got, ok := id(p); !ok || got != n.ID() {
+			t.Errorf("%q: id %v, %v; node %v", p, got, ok, n.ID())
 		}
+	}
+	if _, ok := id("a/missing"); ok {
+		t.Error("a/missing: found")
+	}
+	if want := []string{f.hp("a/x"), f.hp("a"), f.hp("a/b/y"), f.hp("top"), f.hp("a/missing")}; !slices.Equal(fake.asked, want) {
+		t.Errorf("lister asked %q, want %q", fake.asked, want)
+	}
+}
+
+type fakeLister struct {
+	HostFS
+	ids   map[string]core.NodeID
+	asked []string
+}
+
+func (l *fakeLister) hIDs() func(hp string) (core.NodeID, bool) {
+	return func(hp string) (core.NodeID, bool) {
+		l.asked = append(l.asked, hp)
+		id, ok := l.ids[hp]
+		return id, ok
 	}
 }
