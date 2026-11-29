@@ -742,7 +742,7 @@ type dfile struct {
 	f       *os.File
 	hf      core.File  // a host-backed file's vfs handle: fstat goes through it (hf.Stat), f is only the borrowed data-plane descriptor; nil for non-host and non-file fds
 	vinfo   core.Info  // a directory's vfs-node stat, taken at open: fstat reports this, not the raw directory fd's
-	sn      core.Node  // the vfs node of an in-memory object whose data plane is another (a mknod'd device served by a host device): fstat stats it
+	sn      core.Node  // a special's vfs node (a mknod'd device, whose data plane may be a host device): fstat reports its identity, the overlay's across copy-up, and, with no hf, its attributes
 	vf      core.File  // a non-host regular file's backing (in-memory, user-defined); nil for host and non-regular fds
 	vn      core.Node  // its node, for fstat and SEEK_END
 	fs      *dfs       // set with vf/vn: reaches the per-vnode MAP_SHARED backing (sharedback.go)
@@ -2161,7 +2161,11 @@ func (g *dguest) fdStatOf(d *dfile) (lxStat, lxErrno) {
 		if err != nil {
 			return lxStat{}, osErrno(err)
 		}
-		st := nodeStat(info.Attr(), info.ID())
+		id := info.ID()
+		if d.sn != nil {
+			id = d.sn.ID()
+		}
+		st := nodeStat(info.Attr(), id)
 		if p := d.perm().Load(); p&permSet != 0 {
 			st.mode = st.mode&^0o7777 | p&0o7777
 		}

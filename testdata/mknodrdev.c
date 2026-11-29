@@ -11,16 +11,16 @@
 // laboon may back them with, then check that every stat form reports the guest's
 // own type and major:minor: by name, by an O_PATH and a read fd, after rename,
 // through a hard link, after a chmod, and in the root overlay, /tmp and a tmpfs.
-// argv[1..] are extra paths of devices already in the image, as "path:c|b:maj:min";
+// argv[1..] are extra paths of nodes already in the image, as "path:c|b|p:maj:min";
 // "image" instead makes those devices under /img. Prints MKNODRDEV-OK.
 
 static int bad;
 
 static void want(const char *what, const char *p, unsigned mode, dev_t rdev, int blk, unsigned ma, unsigned mi) {
-	int okType = blk ? S_ISBLK(mode) : S_ISCHR(mode);
+	int okType = blk == 2 ? S_ISFIFO(mode) : blk ? S_ISBLK(mode) : S_ISCHR(mode);
 	if (!okType || rdev != makedev(ma, mi)) {
 		printf("BAD %s %s: mode=%o rdev=%u:%u want %s %u:%u\n", what, p, mode,
-			major(rdev), minor(rdev), blk ? "blk" : "chr", ma, mi);
+			major(rdev), minor(rdev), blk == 2 ? "fifo" : blk ? "blk" : "chr", ma, mi);
 		bad++;
 	}
 }
@@ -107,6 +107,11 @@ static void dir(const char *d) {
 	int rc = open(c, O_RDONLY);
 	if (rc < 0) { printf("BAD open %s: %s\n", c, strerror(errno)); bad++; return; }
 	byFd("read", rc, c, 0, 1, 7);
+	struct stat ia, ib;
+	if (stat(c, &ia) != 0 || fstat(rc, &ib) != 0 || ia.st_dev != ib.st_dev || ia.st_ino != ib.st_ino) {
+		printf("BAD identity %s: stat %lu:%lu fstat %lu:%lu\n", c, (unsigned long)ia.st_dev, (unsigned long)ia.st_ino, (unsigned long)ib.st_dev, (unsigned long)ib.st_ino);
+		bad++;
+	}
 	char z = 1;
 	if (read(rc, &z, 1) != 1 || z != 0) { printf("BAD read %s\n", c); bad++; }
 
@@ -152,6 +157,7 @@ int main(int argc, char **argv) {
 		mk("/img/full", 0, 1, 7);
 		mk("/img/loop3", 1, 7, 3);
 		mk("/img/fuse", 0, 10, 229);
+		if (mkfifo("/img/fifo", 0640) != 0) { printf("BAD mkfifo: %s\n", strerror(errno)); bad++; }
 		if (bad) return 3;
 		printf("MKNODRDEV-OK\n");
 		return 0;
@@ -166,7 +172,7 @@ int main(int argc, char **argv) {
 		char p[256], k;
 		unsigned ma, mi;
 		if (sscanf(argv[i], "%255[^:]:%c:%u:%u", p, &k, &ma, &mi) != 4) { printf("BAD arg %s\n", argv[i]); return 2; }
-		int blk = k == 'b';
+		int blk = k == 'p' ? 2 : k == 'b';
 		byName(p, blk, ma, mi);
 		struct stat st;
 		if (stat(p, &st) == 0 && (st.st_mode & 07777) != 0640) { printf("BAD image %s: mode %o, want 0640\n", p, st.st_mode & 07777); bad++; }
@@ -176,6 +182,16 @@ int main(int argc, char **argv) {
 		if (chmod(p, 0604) != 0) { printf("BAD chmod %s: %s\n", p, strerror(errno)); bad++; }
 		byName(p, blk, ma, mi);
 		byFd("image+chmod", fd, p, blk, ma, mi);
+		int rd = blk == 2 ? -1 : open(p, O_RDONLY);
+		if (rd >= 0) {
+			struct stat a, b;
+			if (stat(p, &a) != 0 || fstat(rd, &b) != 0 || a.st_dev != b.st_dev || a.st_ino != b.st_ino) {
+				printf("BAD identity %s: stat %lu:%lu fstat %lu:%lu\n", p, (unsigned long)a.st_dev, (unsigned long)a.st_ino, (unsigned long)b.st_dev, (unsigned long)b.st_ino);
+				bad++;
+			}
+			byFd("image+chmod+read", rd, p, blk, ma, mi);
+			close(rd);
+		}
 		char q[300];
 		snprintf(q, sizeof q, "%s.moved", p);
 		if (rename(p, q) != 0) { printf("BAD rename %s: %s\n", p, strerror(errno)); bad++; } else byName(q, blk, ma, mi);

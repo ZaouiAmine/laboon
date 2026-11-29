@@ -469,11 +469,12 @@ func (g *dguest) openVirtualDev(gp string, flags int64) int64 {
 }
 
 // holdNode gives d, whose data plane is another object (a mknod'd device served
-// by a host device), the guest object's own vfs identity, so fstat and the
-// file's identity answer from it live: the node's host-backed handle, which
-// follows the object across rename and sees every metadata change, or for an
-// in-memory backend the node itself.
+// by a host device), the guest object's own vfs node and handle, so fstat
+// answers from them live: the node's identity, and the attributes of its
+// host-backed handle, which follows the object across rename and sees every
+// metadata change, or for an in-memory backend of the node itself.
 func (d *dfile) holdNode(n core.Node) {
+	d.sn = n
 	if h, err := n.Open(os.O_RDONLY); err == nil {
 		if _, host := hostFdOf(h); host {
 			d.hf = h
@@ -481,7 +482,6 @@ func (d *dfile) holdNode(n core.Node) {
 		}
 		h.Close()
 	}
-	d.sn = n
 }
 
 // releaseNode closes what holdNode took, for a description never installed.
@@ -586,7 +586,7 @@ func (g *dguest) install(fsys core.FileSystem, node core.Node, nf core.File, gp 
 			nf.Close()
 			return sErr(lxEBADF)
 		}
-		d.f, d.hf = f, nf
+		d.f, d.hf, d.sn = f, nf, node
 	}
 	return g.installD(d, flags)
 }
