@@ -127,11 +127,10 @@ func (d *DiskFS) Create(dir core.Node, name string, spec core.CreateSpec) (core.
 		err = os.Mkdir(hp, os.FileMode(core.HostMode(spec.Mode, true))&0o7777)
 	case core.Symlink:
 		err = os.Symlink(spec.Target, hp)
-	case core.Fifo, core.Chardev, core.Blockdev, core.Socket:
-		// An unprivileged host cannot mknod; keep a placeholder file and record
-		// the real kind and device number so Stat reports them.
-		err = os.WriteFile(hp, nil, 0o600)
 	default:
+		// A regular file, or a special node's placeholder (an unprivileged host
+		// cannot mknod one), made the same way so its mode reads back alike;
+		// record keeps the node's kind and device number.
 		var file *os.File
 		if file, err = os.OpenFile(hp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, os.FileMode(core.HostMode(spec.Mode, false))&0o777); file != nil {
 			file.Close()

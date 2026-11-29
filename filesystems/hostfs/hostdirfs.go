@@ -302,14 +302,10 @@ func (f *HostDirFS) Create(dir core.Node, name string, spec core.CreateSpec) (co
 		err = f.h.hMkfifo(hp, hm)
 	case core.Socket:
 		err = f.h.hMksock(hp, hm)
-	case core.Chardev, core.Blockdev:
-		// An unprivileged host cannot mknod a device; keep a placeholder file and
-		// record its kind and number so Stat reports them.
-		var file *os.File
-		if file, err = f.h.hOpen(hp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600); file != nil {
-			file.Close()
-		}
 	default:
+		// A regular file, or a device's placeholder (an unprivileged host cannot
+		// mknod one), made the same way so its mode reads back alike; record
+		// keeps the device's kind and number.
 		var file *os.File
 		if file, err = f.h.hOpen(hp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, os.FileMode(hm&0o777)); file != nil {
 			file.Close()
@@ -753,6 +749,15 @@ func (l *Layer) Persist(store *core.MetaStore) error {
 			default:
 				l.SetMode(gp, perm)
 			}
+		} else if ok && o.Special && o.Kind != core.Symlink && fi.Mode().IsRegular() {
+			perm := uint32(fi.Mode().Perm())
+			if typed {
+				perm = t & 0o7777
+			}
+			if o.HasMode {
+				perm = o.Mode
+			}
+			l.Special(gp, o.Kind, o.Rdev, perm)
 		} else if fi.Mode()&os.ModeNamedPipe != 0 {
 			perm := uint32(fi.Mode().Perm())
 			if ok && o.HasMode {
