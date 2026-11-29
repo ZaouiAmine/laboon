@@ -95,3 +95,44 @@ func TestCopyTreeNTFSRoot(t *testing.T) {
 		}
 	}
 }
+
+// TestApplyToSymlinkRootfs proves a host symlink a layer holds (as COPY makes
+// one) lands in a root in the root's own form and reads back as the same link
+// through RootfsDir, there and in a copy of that root.
+func TestApplyToSymlinkRootfs(t *testing.T) {
+	up := t.TempDir()
+	ns := namespace.NewNamespace(NewDirFS(up))
+	loc, err := ns.Resolve("/", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := loc.FS.Create(loc.Node, "link", core.CreateSpec{Kind: core.Symlink, Target: "/etc/passwd"}); err != nil {
+		t.Fatal(err)
+	}
+	l, err := LayerFromDir(up)
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := t.TempDir()
+	root := filepath.Join(base, "root")
+	if err := l.ApplyTo(root); err != nil {
+		t.Fatal(err)
+	}
+	cp := filepath.Join(base, "copy")
+	if err := CopyTree(root, cp); err != nil {
+		t.Fatal(err)
+	}
+	for _, dir := range []string{root, cp} {
+		loc, err := namespace.NewNamespace(RootfsDir(dir)).Resolve("/link", false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		a, err := loc.Node.Stat()
+		if err != nil || a.Kind != core.Symlink || a.Target != "/etc/passwd" {
+			t.Errorf("%s: link = %v %q, %v; want symlink /etc/passwd", dir, a.Kind, a.Target, err)
+		}
+		if got, err := loc.Node.Readlink(); err != nil || got != "/etc/passwd" {
+			t.Errorf("%s: readlink = %q, %v; want /etc/passwd", dir, got, err)
+		}
+	}
+}
