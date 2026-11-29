@@ -68,6 +68,33 @@ func TestDeviceCreateStat(t *testing.T) {
 	}
 }
 
+// A device or file whose last name is removed while a handle holds it keeps its
+// kind, number and mode for that handle, as an unlinked Linux inode does.
+func TestUnlinkedKeepsAttrs(t *testing.T) {
+	d, _, _ := deviceDir(t)
+	nodes := append(testDevices[:1:1], testDevices[0])
+	nodes[1].name, nodes[1].spec = "reg", core.CreateSpec{Kind: core.Reg, Mode: 0o640}
+	for _, dv := range nodes {
+		n, err := d.Create(d.Root(), dv.name, dv.spec)
+		if err != nil {
+			t.Fatal(err)
+		}
+		h, err := n.Open(0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer h.Close()
+		if err := d.Remove(d.Root(), dv.name, false); err != nil {
+			t.Fatal(err)
+		}
+		info, err := h.Stat()
+		if err != nil {
+			t.Fatal(err)
+		}
+		checkDevice(t, dv.name+" unlinked", info.Attr(), dv.spec)
+	}
+}
+
 // A kept upper persists its devices and fifos into the layer's sidecar, so a
 // build that captures the layer, and the tree it is applied onto, still see
 // them. A fifo the host made for real is neither opened nor copied (that blocks

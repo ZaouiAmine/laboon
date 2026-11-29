@@ -803,15 +803,18 @@ func (fs *WinFS) hUnlink(p string, dir bool) error {
 		}
 		return &os.PathError{Op: "unlink", Path: p, Err: lxEISDIR}
 	}
+	held := false
 	if dir {
 		err = windows.RemoveDirectory(extPath(p))
 	} else {
-		err = deletePosix(p)
+		held, err = unlinkPosix(p)
 	}
 	if err != nil {
 		return &os.PathError{Op: "unlink", Path: p, Err: err}
 	}
-	if fi.NumberOfLinks <= 1 {
+	// A file still open keeps its mode and times past its last name, as an
+	// unlinked Linux inode does, for the handles that fstat it.
+	if fi.NumberOfLinks <= 1 && !held {
 		metaDel(k)
 	}
 	return nil
@@ -820,17 +823,28 @@ func (fs *WinFS) hUnlink(p string, dir bool) error {
 // deletePosix unlinks p with POSIX semantics: the name goes at once even while
 // the file is open.
 func deletePosix(p string) error {
-	h, err := windows.CreateFile(extPath(p), windows.DELETE,
-		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE, nil, windows.OPEN_EXISTING, fileFlagsReparseBackup, 0)
+	_, err := unlinkPosix(p)
+	return err
+}
+
+// unlinkPosix is deletePosix, also reporting whether another handle still
+// holds the file: its exclusive open is refused while one does.
+func unlinkPosix(p string) (held bool, err error) {
+	h, err := windows.CreateFile(extPath(p), windows.DELETE, 0, nil, windows.OPEN_EXISTING, fileFlagsReparseBackup, 0)
 	if err != nil {
-		return err
+		held = true
+		h, err = windows.CreateFile(extPath(p), windows.DELETE,
+			windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE, nil, windows.OPEN_EXISTING, fileFlagsReparseBackup, 0)
+		if err != nil {
+			return false, err
+		}
 	}
 	defer windows.CloseHandle(h)
 	flags := uint32(dispositionDelete | dispositionPosix | dispositionIgnoreRdonl)
 	if err := windows.SetFileInformationByHandle(h, fileDispositionInfoEx, (*byte)(unsafe.Pointer(&flags)), 4); err != nil {
-		return windows.DeleteFile(extPath(p))
+		return held, windows.DeleteFile(extPath(p))
 	}
-	return nil
+	return held, nil
 }
 
 func (fs *WinFS) hChmod(p string, mode uint32) error {
