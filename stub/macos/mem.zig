@@ -106,6 +106,7 @@ pub fn drawLayout(flags: u32) void {
     }
     lock.lock();
     taken.clearRetainingCapacity();
+    images.clearRetainingCapacity();
     takeHost();
     lock.unlock();
 }
@@ -1174,8 +1175,16 @@ pub fn mapStack(n: u64) u64 {
     return place(stack_top - n, n, PROT_RW, D_PRIVATE | D_ANON, -1, 0, false);
 }
 
+// images are the stub's own loads into the guest's space, each image with the
+// islands after it: a fork copies them wherever they are, outside the guest
+// window too (a non-PIE program linked high).
+var images: std.ArrayListUnmanaged(Run) = .{};
+
 pub fn noteImage(lo: u64, hi: u64) void {
-    noteTaken(lo, hi - lo, false);
+    lock.lock();
+    defer lock.unlock();
+    takenAdd(lo, hi);
+    images.append(gpa, .{ .lo = lo, .hi = hi }) catch {};
 }
 
 // rwx_state caches the supervisor's answer to LC_RWX: 0 not asked yet, 1
@@ -2132,6 +2141,7 @@ pub fn forkRegions(out: *std.ArrayList(ForkRegion)) bool {
     ranges.append(.{ .lo = TOP_LO, .hi = HOST_TOP }) catch return false;
     for (anons.items) |e| ranges.append(.{ .lo = e.lo, .hi = e.hi }) catch return false;
     for (vmas.items) |e| ranges.append(.{ .lo = e.lo, .hi = e.hi }) catch return false;
+    for (images.items) |e| ranges.append(.{ .lo = e.lo, .hi = e.hi }) catch return false;
     if (brk_base != 0) ranges.append(.{ .lo = brk_base, .hi = brk_base + BRK_RESERVE }) catch return false;
     const pi = procinfo.info;
     for ([_]Range{ .{ .lo = pi.main_lo, .hi = pi.main_hi }, .{ .lo = pi.interp_lo, .hi = pi.interp_hi }, .{ .lo = pi.stack_lo, .hi = pi.stack_hi } }) |r| {
@@ -2178,12 +2188,12 @@ pub fn forkRegions(out: *std.ArrayList(ForkRegion)) bool {
 }
 
 // ForkState heads the tables a fork child takes over.
-pub const ForkState = extern struct { brk_base: u64, brk_cur: u64, brk_end: u64, brk_hint: u64, hint_exe: u64, stack_top: u64, mmap_base: u64, legacy_base: u64, legacy: u8, rwx: u8, nvma: u32, nanon: u32, nroom: u32, ntaken: u32 };
+pub const ForkState = extern struct { brk_base: u64, brk_cur: u64, brk_end: u64, brk_hint: u64, hint_exe: u64, stack_top: u64, mmap_base: u64, legacy_base: u64, legacy: u8, rwx: u8, nvma: u32, nanon: u32, nroom: u32, ntaken: u32, nimage: u32 };
 
 // forkSave appends the tables to buf, after forkRegions; the child is the
 // same binary, so the entries go as they are.
 pub fn forkSave(buf: *std.ArrayList(u8)) bool {
-    const st = ForkState{ .brk_base = brk_base, .brk_cur = brk_cur, .brk_end = brk_end, .brk_hint = brk_hint, .hint_exe = hint_exe, .stack_top = stack_top, .mmap_base = mmap_base, .legacy_base = legacy_base, .legacy = @intFromBool(legacy), .rwx = rwx_state.load(.monotonic), .nvma = @intCast(vmas.items.len), .nanon = @intCast(anons.items.len), .nroom = @intCast(nrooms), .ntaken = @intCast(taken.items.len) };
+    const st = ForkState{ .brk_base = brk_base, .brk_cur = brk_cur, .brk_end = brk_end, .brk_hint = brk_hint, .hint_exe = hint_exe, .stack_top = stack_top, .mmap_base = mmap_base, .legacy_base = legacy_base, .legacy = @intFromBool(legacy), .rwx = rwx_state.load(.monotonic), .nvma = @intCast(vmas.items.len), .nanon = @intCast(anons.items.len), .nroom = @intCast(nrooms), .ntaken = @intCast(taken.items.len), .nimage = @intCast(images.items.len) };
     buf.appendSlice(std.mem.asBytes(&st)) catch return false;
     buf.appendSlice(std.mem.sliceAsBytes(vmas.items)) catch return false;
     buf.appendSlice(std.mem.sliceAsBytes(anons.items)) catch return false;
@@ -2193,6 +2203,7 @@ pub fn forkSave(buf: *std.ArrayList(u8)) bool {
         buf.appendSlice(std.mem.asBytes(&r)) catch return false;
     }
     buf.appendSlice(std.mem.sliceAsBytes(taken.items)) catch return false;
+    buf.appendSlice(std.mem.sliceAsBytes(images.items)) catch return false;
     return wx.forkSave(buf);
 }
 
@@ -2223,7 +2234,8 @@ pub fn forkLoad(b: *[]const u8) bool {
     const na = st.nanon * @sizeOf(Anon);
     const nr = st.nroom * @sizeOf(Room);
     const nt = st.ntaken * @sizeOf(Run);
-    if (b.len < nv + na + nr + nt or st.nroom > rooms.len) return false;
+    const ni = st.nimage * @sizeOf(Run);
+    if (b.len < nv + na + nr + nt + ni or st.nroom > rooms.len) return false;
     for (std.mem.bytesAsSlice(Vma, @as([]align(1) const u8, b.*[0..nv]))) |v| {
         if (!vmaAdd(v)) return false;
     }
@@ -2233,8 +2245,10 @@ pub fn forkLoad(b: *[]const u8) bool {
     nrooms = st.nroom;
     taken.clearRetainingCapacity();
     for (std.mem.bytesAsSlice(Run, @as([]align(1) const u8, b.*[nv + na + nr .. nv + na + nr + nt]))) |e| taken.append(gpa, e) catch return false;
+    images.clearRetainingCapacity();
+    for (std.mem.bytesAsSlice(Run, @as([]align(1) const u8, b.*[nv + na + nr + nt .. nv + na + nr + nt + ni]))) |e| images.append(gpa, e) catch return false;
     takeHost();
-    b.* = b.*[nv + na + nr + nt ..];
+    b.* = b.*[nv + na + nr + nt + ni ..];
     return true;
 }
 
