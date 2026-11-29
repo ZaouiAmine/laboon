@@ -1236,10 +1236,13 @@ func (g *dguest) statfsPath(gp string) (core.StatFS, error) {
 	// gp is already symlink-resolved by the caller (lookup for a pathname, open
 	// time for an O_PATH fd), so do not follow the last component again — an
 	// O_PATH|O_NOFOLLOW fd names the symlink itself, whose fs statfs reports.
-	loc, err := g.vns().Resolve(gp, false)
-	if err != nil {
-		return core.StatFS{}, err
+	// Resolve exactly, so a component swapped for a symlink since the lookup
+	// cannot report a filesystem from outside the guest's chroot/BENEATH scope.
+	loc, le := g.resolveExact(gp, false)
+	if le != 0 {
+		return core.StatFS{}, lxErr(le)
 	}
+	var err error
 	if sf, ok := loc.FS.(core.StatFSer); ok {
 		st, err := sf.StatFS(loc.Node)
 		if !errors.Is(err, errors.ErrUnsupported) {

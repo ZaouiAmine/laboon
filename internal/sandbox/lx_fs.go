@@ -2267,11 +2267,31 @@ func (g *dguest) statPath(dirfd int64, pathAddr uint64, flags int64) (lxStat, lx
 		}
 	}
 	// The walk's own location is stated, not found again by a second walk.
-	st, e := g.statLoc(loc)
+	st, e := g.statExact(loc)
 	if g.ov.mk.await(loc.Path) {
-		return g.statNode(loc.Path)
+		return g.statExact(namespace.Loc{Path: loc.Path})
 	}
 	return st, e
+}
+
+// statExact is statLoc for a location a walk found. One the walk gave without
+// its node (a cached walk) is resolved exactly, so a path component another
+// thread swapped for a symlink since cannot send the stat to a file outside a
+// chroot or RESOLVE_BENEATH scope.
+func (g *dguest) statExact(loc namespace.Loc) (lxStat, lxErrno) {
+	if loc.Node == nil {
+		if fi, e, ok := g.ttyLstat(loc.Path); ok {
+			if e != 0 {
+				return lxStat{}, e
+			}
+			return g.linuxStat(fi), 0
+		}
+		var e lxErrno
+		if loc, e = g.resolveExact(loc.Path, false); e != 0 {
+			return lxStat{}, e
+		}
+	}
+	return g.statLoc(loc)
 }
 
 // applyInitDir points the init process at cfg.Dir (the image's WorkingDir, or

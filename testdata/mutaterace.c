@@ -17,8 +17,9 @@
 #define ROUNDS 40000
 static const char *a, *b, *op;
 static volatile int stop, escaped;
-static int chmodmode, rootfd;
+static int chmodmode, statmode, rootfd;
 static const char *outName; // name to watch for at the namespace root
+#define OUTSIZE 111 // the outside victim's distinctive size, for stat mode
 
 static void *swapper(void *x) {
 	(void)x;
@@ -28,8 +29,11 @@ static void *swapper(void *x) {
 }
 static void *worker(void *x) {
 	(void)x;
+	struct stat st;
 	for (int i = 0; i < ROUNDS && !stop; i++) {
-		if (chmodmode)
+		if (statmode) {
+			if (stat(op, &st) == 0 && st.st_size == OUTSIZE) { escaped = stop = 1; return 0; }
+		} else if (chmodmode)
 			chmod(op, 0777);
 		else
 			mkdir(op, 0777);
@@ -38,6 +42,7 @@ static void *worker(void *x) {
 }
 static void *watcher(void *x) {
 	(void)x;
+	if (statmode) return 0; // stat mode: the worker observes the leak directly
 	struct stat st;
 	while (!stop) {
 		if (syscall(SYS_newfstatat, rootfd, outName, &st, 0) == 0) {
@@ -53,10 +58,13 @@ int main(int argc, char **argv) {
 	if (argc < 2)
 		return 2;
 	chmodmode = !strcmp(argv[1], "chmod");
-	if (chmodmode) {
-		// The victim lives outside the jail, at the namespace root, mode 0600.
+	statmode = !strcmp(argv[1], "stat");
+	if (chmodmode || statmode) {
+		// The victim lives outside the jail, at the namespace root.
+		char big[OUTSIZE]; memset(big, 'x', sizeof big);
 		int fd = open("/victim", O_WRONLY | O_CREAT | O_TRUNC, 0600);
 		if (fd < 0) { perror("/victim"); return 10; }
+		if (statmode && write(fd, big, sizeof big) != sizeof big) { perror("write"); return 10; }
 		close(fd);
 		outName = "victim";
 		op = "/real/victim";
@@ -67,9 +75,10 @@ int main(int argc, char **argv) {
 	if ((rootfd = open("/", O_RDONLY | O_DIRECTORY)) < 0) { perror("rootfd"); return 10; }
 	mkdir("/tmp/jail", 0755);
 	mkdir("/tmp/jail/real", 0755);
-	if (chmodmode) {
-		// A decoy of the same name inside the jail, so the clamped first walk
-		// finds the file and the race is over its parent, not the leaf.
+	if (chmodmode || statmode) {
+		// A decoy of the same name inside the jail (size 0, so stat mode tells it
+		// from the outside victim), so the clamped first walk finds the file and
+		// the race is over its parent, not the leaf.
 		int fd = open("/tmp/jail/real/victim", O_WRONLY | O_CREAT | O_TRUNC, 0600);
 		if (fd < 0) { perror("decoy"); return 10; }
 		close(fd);

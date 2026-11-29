@@ -14,7 +14,7 @@ import (
 // the jail. The guest watches the namespace root through a pre-chroot dirfd and
 // reports an escape; a bounded re-walk refuses the swapped-in link.
 func TestMutateSwapRace(t *testing.T) {
-	for _, mode := range []string{"mkdir", "chmod"} {
+	for _, mode := range []string{"mkdir", "chmod", "stat"} {
 		t.Run(mode, func(t *testing.T) {
 			root, exe := guestRoot(t, "mutaterace")
 			ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
