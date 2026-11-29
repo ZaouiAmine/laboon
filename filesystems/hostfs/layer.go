@@ -186,14 +186,18 @@ func (l *Layer) Hardlink(newp, oldp string) error {
 
 // Special records a device, fifo or socket node at p as a placeholder file with
 // its kind in the override map (an unprivileged layer cannot make a real one).
+// A real special node the host already holds there (a fifo a run made) is kept
+// as it is: writing it would open it, which blocks a fifo with no reader.
 func (l *Layer) Special(p string, k core.Kind, rdev uint64, mode uint32) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if err := l.mkparent(p); err != nil {
 		return err
 	}
-	if err := os.WriteFile(l.host(p), nil, 0o600); err != nil {
-		return err
+	if fi, err := os.Lstat(l.host(p)); err != nil || fi.Mode().IsRegular() {
+		if err := os.WriteFile(l.host(p), nil, 0o600); err != nil {
+			return err
+		}
 	}
 	o := l.ov(p)
 	o.Special, o.Kind, o.Rdev, o.Mode, o.HasMode = true, k, rdev, mode&0o7777, true

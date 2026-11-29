@@ -68,11 +68,15 @@ func TestDeviceCreateStat(t *testing.T) {
 	}
 }
 
-// A kept upper persists its devices into the layer's sidecar, so a build that
-// captures the layer (and every later run over it) still sees the devices.
+// A kept upper persists its devices and fifos into the layer's sidecar, so a
+// build that captures the layer, and the tree it is applied onto, still see
+// them. A fifo the host made for real is neither opened nor copied (that blocks
+// with no reader).
 func TestPersistDevices(t *testing.T) {
 	d, store, root := deviceDir(t)
-	for _, dv := range testDevices {
+	nodes := append(testDevices[:len(testDevices):len(testDevices)], testDevices[0])
+	nodes[len(nodes)-1].name, nodes[len(nodes)-1].spec = "fifo", core.CreateSpec{Kind: core.Fifo, Mode: 0o640}
+	for _, dv := range nodes {
 		if _, err := d.Create(d.Root(), dv.name, dv.spec); err != nil {
 			t.Fatal(err)
 		}
@@ -91,11 +95,21 @@ func TestPersistDevices(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, dv := range testDevices {
-		a, ok := l2.Stat("/" + dv.name)
-		if !ok {
-			t.Fatalf("%s missing from the layer", dv.name)
+	dst := t.TempDir()
+	if err := l2.ApplyTo(dst); err != nil {
+		t.Fatal(err)
+	}
+	l3, err := LayerFromDir(dst)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, dv := range nodes {
+		for _, l := range []*Layer{l2, l3} {
+			a, ok := l.Stat("/" + dv.name)
+			if !ok {
+				t.Fatalf("%s missing from %s", dv.name, l.dir)
+			}
+			checkDevice(t, dv.name+" in "+l.dir, a, dv.spec)
 		}
-		checkDevice(t, dv.name+" in layer", a, dv.spec)
 	}
 }

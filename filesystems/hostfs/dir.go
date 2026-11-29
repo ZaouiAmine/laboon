@@ -109,7 +109,15 @@ func (l *Layer) ApplyTo(root string) error {
 					links[id] = target
 				}
 			}
-			if !linked {
+			if !fi.Mode().IsRegular() {
+				// A real special node the layer holds (a run's fifo): its kind is
+				// carried with the metadata, onto a placeholder, as Special makes;
+				// copying it would open it.
+				os.Remove(target)
+				if err := os.WriteFile(target, nil, 0o600); err != nil {
+					return err
+				}
+			} else if !linked {
 				if err := copyFile(hp, target, fi.Mode().Perm()|0o600); err != nil {
 					return err
 				}
