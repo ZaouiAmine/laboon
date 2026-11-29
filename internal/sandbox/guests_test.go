@@ -65,13 +65,19 @@ func guestPath(t testing.TB, name string) string {
 }
 
 // notStaged fails t for what missing from the staged guest directory dir,
-// naming the commit scripts/guests.sh staged it from (its STAGED file): a
-// guest added since then is missing until the directory is restaged.
+// naming the commits scripts/guests.sh staged its parts from (its STAGED.<part>
+// files): a guest added since then is missing until the directory is restaged.
 func notStaged(t testing.TB, dir, what string) {
 	t.Helper()
+	var parts []string
+	for _, p := range []string{"glibc", "musl", "go"} {
+		if b, err := os.ReadFile(filepath.Join(dir, "STAGED."+p)); err == nil {
+			parts = append(parts, strings.Fields(string(b))...)
+		}
+	}
 	from := "an unrecorded commit"
-	if b, err := os.ReadFile(filepath.Join(dir, "STAGED")); err == nil {
-		from = strings.Join(strings.Fields(string(b)), " ")
+	if len(parts) > 0 {
+		from = strings.Join(parts, " ")
 	}
 	t.Fatalf("%s is not staged in LC_GUEST_DIR=%s, staged from %s: restage it with scripts/guests.sh", what, dir, from)
 }

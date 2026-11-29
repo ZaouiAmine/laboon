@@ -82,7 +82,8 @@ func m5Guests(t *testing.T) map[string][]byte {
 	t.Helper()
 	files := map[string]string{"usr/lib/libm5.so": "libm5.so", "usr/lib/libm5b.so": "libm5b.so", "bin/m5dyn": "m5dyn", "bin/m5dlopen": "m5dlopen"}
 	dir := os.Getenv("LC_GUEST_DIR")
-	if dir == "" {
+	staged := dir != ""
+	if !staged {
 		if runtime.GOOS != "linux" {
 			t.Fatalf("Linux guests are not built on %s: stage them with scripts/guests.sh and set LC_GUEST_DIR", runtime.GOOS)
 		}
@@ -108,7 +109,10 @@ func m5Guests(t *testing.T) map[string][]byte {
 	for at, n := range files {
 		b, err := os.ReadFile(filepath.Join(dir, n))
 		if err != nil {
-			notStaged(t, dir, n+" ("+err.Error()+")")
+			if staged {
+				notStaged(t, dir, n+" ("+err.Error()+")")
+			}
+			t.Fatalf("zig built no %s: %v", n, err)
 		}
 		out[at] = b
 	}

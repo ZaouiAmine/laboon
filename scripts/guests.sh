@@ -15,11 +15,12 @@
 # the suite with LC_GUEST_DIR=OUTDIR. A guest that does not build fails the
 # script, as a guest missing from OUTDIR fails its test.
 #
-# OUTDIR/STAGED records the commit each part was built from (STAMP, by default
-# git describe), and a missing guest's failure names it. Restage the whole
-# directory after a testdata change, not single guests: build every part into
-# a fresh OUTDIR and copy it over the staged one (rsync -rlc copies only what
-# changed), or the guests added since go missing and the changed ones stale.
+# OUTDIR/STAGED.<part> records the commit each part was built from (STAMP, by
+# default git describe), and a missing guest's failure names it. Restage whole
+# parts after a testdata change, not single guests: build the parts into a
+# fresh OUTDIR, on one host or several, and copy it over the staged one (rsync
+# -rlc copies only what changed, and a part's STAGED file travels with it), or
+# the guests added since go missing and the changed ones stale.
 #
 # PARTS picks what to build, of "glibc musl go" (all by default), so the parts
 # can come from different hosts into one OUTDIR: glibc from a native gcc, musl
@@ -105,13 +106,6 @@ if [ -n "$failed" ]; then
 	exit 1
 fi
 stamp=${STAMP:-$(git describe --always --dirty 2>/dev/null || echo unknown)}
-{
-	for p in glibc musl go; do
-		if has $p; then
-			echo "$p@$stamp"
-		elif [ -f "$out/STAGED" ]; then
-			grep "^$p@" "$out/STAGED" || true
-		fi
-	done
-} > "$out/STAGED.new"
-mv "$out/STAGED.new" "$out/STAGED"
+for p in $parts; do
+	echo "$p@$stamp" > "$out/STAGED.$p"
+done
