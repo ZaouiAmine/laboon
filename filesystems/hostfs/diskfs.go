@@ -126,7 +126,7 @@ func (d *DiskFS) Create(dir core.Node, name string, spec core.CreateSpec) (core.
 	case core.Dir:
 		err = os.Mkdir(hp, os.FileMode(core.HostMode(spec.Mode, true))&0o7777)
 	case core.Symlink:
-		err = os.Symlink(spec.Target, hp)
+		err = os.Symlink(hostLink(spec.Target), hp)
 	default:
 		// A regular file, or a special node's placeholder (an unprivileged host
 		// cannot mknod one), made the same way so its mode reads back alike;
@@ -227,7 +227,7 @@ func (n *diskNode) Stat() (core.Attr, error) {
 		a.Nlink = 1
 	}
 	if a.Kind == core.Symlink {
-		a.Target, _ = os.Readlink(n.fs.hp(n.p))
+		a.Target, _ = n.Readlink()
 	}
 	n.fs.mu.Lock()
 	if o := n.fs.over[clean(n.p)]; o != nil {
@@ -288,7 +288,10 @@ func (n *diskNode) SetAttr(u core.AttrUpdate) error {
 	return nil
 }
 
-func (n *diskNode) Readlink() (string, error) { return os.Readlink(n.fs.hp(n.p)) }
+func (n *diskNode) Readlink() (string, error) {
+	t, err := os.Readlink(n.fs.hp(n.p))
+	return guestLink(t), err
+}
 
 func (n *diskNode) Open(flags int) (core.File, error) {
 	f, err := os.OpenFile(n.fs.hp(n.p), flags, 0)

@@ -17,11 +17,23 @@ func TestHostLinkRoundTrip(t *testing.T) {
 	}
 }
 
-// TestDirFSSymlinkTarget proves a symlink made through the plain host-directory
-// backend reads back the Linux target it was given, on every host.
+// TestDirFSSymlinkTarget proves a symlink made through the host-directory
+// backends reads back the Linux target it was given, on every host.
 func TestDirFSSymlinkTarget(t *testing.T) {
 	dir := t.TempDir()
-	ns := namespace.NewNamespace(NewDirFS(dir))
+	linkTargets(t, NewDiskFS(t.TempDir()))
+	linkTargets(t, NewDirFS(dir))
+	l, err := LayerFromDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a, ok := l.Stat("abs"); !ok || a.Kind != core.Symlink || a.Target != "/etc/passwd" || a.Mode != 0o777 {
+		t.Errorf("layer abs = %v %q %o, %v; want symlink /etc/passwd 0777", a.Kind, a.Target, a.Mode, ok)
+	}
+}
+
+func linkTargets(t *testing.T, fs core.FileSystem) {
+	ns := namespace.NewNamespace(fs)
 	for name, tgt := range map[string]string{"abs": "/etc/passwd", "rel": "../lib/ld.so", "bs": `x\y`} {
 		loc, err := ns.Resolve("/", true)
 		if err != nil {
@@ -42,13 +54,6 @@ func TestDirFSSymlinkTarget(t *testing.T) {
 		if err != nil || a.Kind != core.Symlink || a.Target != tgt {
 			t.Errorf("stat %s = %v %q, %v; want symlink %q", name, a.Kind, a.Target, err, tgt)
 		}
-	}
-	l, err := LayerFromDir(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if a, ok := l.Stat("abs"); !ok || a.Kind != core.Symlink || a.Target != "/etc/passwd" || a.Mode != 0o777 {
-		t.Errorf("layer abs = %v %q %o, %v; want symlink /etc/passwd 0777", a.Kind, a.Target, a.Mode, ok)
 	}
 }
 
