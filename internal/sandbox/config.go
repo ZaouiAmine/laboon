@@ -89,9 +89,10 @@ type Config struct {
 	// cache shared by all runs in this process.
 	Cache *rewrite.Cache
 	// NoRewrite skips syscall rewriting, so every guest syscall is a raw one
-	// that reaches the host's backstop: on Linux and macOS it is served
-	// through the trap, as a rewritten site is; on Windows the
-	// instrumentation-callback backstop kills the guest (ErrKilled).
+	// that reaches the host's backstop: on Linux it is served through the
+	// seccomp trap, as a rewritten site is; on macOS it reaches Darwin, whose
+	// Seatbelt profile kills the guest (ErrKilled), and on Windows the
+	// instrumentation-callback backstop kills it (ErrKilled).
 	NoRewrite bool
 	// StrictRewrite refuses a program, or code it maps, whose rewrite leaves
 	// stray syscall encodings: a syscall instruction's bytes inside another

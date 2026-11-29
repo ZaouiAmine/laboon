@@ -4,9 +4,34 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"runtime"
 	"sync"
 	"testing"
 )
+
+// TestNoRewriteEntrySyscall runs, with rewriting disabled, a program whose
+// first syscall comes before it sets any register the call does not name. On
+// arm64 macOS a missed svc whose x16 is 0 would run Darwin's indirect call
+// named by x0, exit(7) here, so the stub enters the program with x16 holding a
+// call the Seatbelt profile kills.
+func TestNoRewriteEntrySyscall(t *testing.T) {
+	var out bytes.Buffer
+	code, err := Run(context.Background(), guestPath(t, "rawentry"), Config{
+		Stdout:    &out,
+		Stderr:    &out,
+		NoRewrite: true,
+	})
+	switch runtime.GOOS {
+	case "windows", "darwin":
+		if !errors.Is(err, ErrKilled) {
+			t.Fatalf("code=%d err=%v out=%q, want ErrKilled", code, err, out.String())
+		}
+	default:
+		if err != nil || code != 1 {
+			t.Fatalf("code=%d err=%v out=%q, want exit 1", code, err, out.String())
+		}
+	}
+}
 
 type cancelOnWrite struct {
 	cancel context.CancelFunc

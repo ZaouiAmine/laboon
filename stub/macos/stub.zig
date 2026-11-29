@@ -242,6 +242,12 @@ const MAP_FAILED: ?*anyopaque = @ptrFromInt(std.math.maxInt(usize));
 // names no class (SIGSYS), and either dies instead of returning an errno the
 // guest would read as its own result. x16 is set at the program's entry to a
 // number denied here (enterGuest).
+// Darwin cannot tell a syscall by its pc, so the backstop is by call number,
+// and a missed arm64 `svc #0` still runs, within this capability set, when its
+// x16 names a call listed here, when x16's low 32 bits are 0 (the indirect
+// call, whose number is x0: a Linux fd 1, 3, 4, 5 or 6 there is exit, read,
+// write, open or close), or when they are 0x80000000 (the platform call,
+// which Seatbelt does not filter and which ignores a code it does not know).
 // This is the Seatbelt analog of the Linux seccomp allowlist. It bounds what
 // the whole process may ask of the kernel: the guest shares this address space,
 // so it can reach these same calls through the stub's own instructions -- the
