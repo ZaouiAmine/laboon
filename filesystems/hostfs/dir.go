@@ -12,14 +12,16 @@ import (
 
 // LayerFromDir opens an existing self-describing OCI layer directory as a
 // dir-backed Layer. Its files back the layer in place and its whiteout markers
-// are read where they lie; guest owner and mode default to the host's unless an
-// override is set later. It is how a build captures a run's kept upper layer.
+// are read where they lie; guest owner and mode come from its sidecar, or from
+// a <dir>.lcmeta for a root unpacked for NTFS, and default to the host's. It
+// is how a build captures a run's kept upper layer.
 func LayerFromDir(dir string) (*Layer, error) {
 	l, err := NewLayer(dir)
 	if err != nil {
 		return nil, err
 	}
 	l.loadMeta()
+	l.addOverrides(rootOverrides(dir))
 	// Index any on-disk whiteout markers so Stat/IsWhiteout see them.
 	filepath.WalkDir(dir, func(hp string, d os.DirEntry, err error) error {
 		if err != nil || d.IsDir() {
@@ -87,14 +89,14 @@ func (l *Layer) ApplyTo(root string) error {
 				return err
 			}
 		case fi.Mode()&os.ModeSymlink != 0:
+			// Made in root's own form (a placeholder where the host keeps no Linux
+			// symlinks), so the next step's run reads it back as the same link.
 			tgt, err := os.Readlink(hp)
 			if err != nil {
 				return err
 			}
-			os.Remove(target)
-			if err := os.Symlink(tgt, target); err != nil {
-				return err
-			}
+			l.carryMeta(dst, name)
+			return dst.Symlink(name, guestLink(tgt), 0o777)
 		default:
 			// Names that shared an inode in the layer stay hardlinks in root, so a
 			// later build step sees the same link group, not independent copies.
@@ -215,4 +217,83 @@ func copyFile(src, dst string, mode os.FileMode) error {
 		return err
 	}
 	return out.Close()
+}
+
+// modeBits are the permission and special bits a materialized file keeps: the
+// 0777 permissions plus setuid, setgid and the sticky bit, so a directory like
+// /tmp stays 1777 and a setuid binary keeps its bit — tools that run as a
+// non-root user during a RUN (apt's _apt, say) need the real permissions.
+const modeBits = os.ModePerm | os.ModeSetuid | os.ModeSetgid | os.ModeSticky
+
+// CopyTree copies the root directory src to dst (files, directories and
+// symlinks), creating dst, with the metadata its host files cannot hold: the
+// sidecar inside src is copied with the files, and a <src>.lcmeta (an image
+// unpacked for NTFS) is carried into dst's sidecar, so its placeholder
+// symlinks stay symlinks there. Modes are set with Chmod, not through the
+// create mode, so they survive the umask and keep the special bits. Special
+// files are skipped, as the image unpacker skips them.
+func CopyTree(src, dst string) error {
+	if err := copyTree(src, dst); err != nil {
+		return err
+	}
+	over := rootOverrides(src)
+	if len(over) == 0 {
+		return nil
+	}
+	l, err := NewLayer(dst)
+	if err != nil {
+		return err
+	}
+	l.loadMeta()
+	l.addOverrides(over)
+	return l.SaveMeta()
+}
+
+// addOverrides records over for the paths l records nothing for.
+func (l *Layer) addOverrides(over map[string]*core.Override) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for p, o := range over {
+		if l.over[p] == nil {
+			l.over[p] = o
+		}
+	}
+}
+
+func copyTree(src, dst string) error {
+	return filepath.WalkDir(src, func(p string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(src, p)
+		if err != nil {
+			return err
+		}
+		target := filepath.Join(dst, rel)
+		fi, err := d.Info()
+		if err != nil {
+			return err
+		}
+		switch {
+		case d.IsDir():
+			if err := os.MkdirAll(target, 0o700); err != nil {
+				return err
+			}
+			return os.Chmod(target, fi.Mode()&modeBits)
+		case fi.Mode()&os.ModeSymlink != 0:
+			tgt, err := os.Readlink(p)
+			if err != nil {
+				return err
+			}
+			os.Remove(target)
+			return os.Symlink(tgt, target)
+		case fi.Mode().IsRegular():
+			if err := copyFile(p, target, fi.Mode().Perm()|0o600); err != nil {
+				return err
+			}
+			return os.Chmod(target, fi.Mode()&modeBits)
+		default:
+			return nil // sockets, devices, fifos: skipped
+		}
+	})
 }

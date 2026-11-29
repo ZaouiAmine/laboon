@@ -5,7 +5,6 @@ import (
 	"io"
 	"os"
 	"path"
-	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -285,74 +284,6 @@ func copyContentVFS(sn, dn core.Node, size int64) error {
 		}
 	}
 	if err := out.Truncate(off); err != nil {
-		out.Close()
-		return err
-	}
-	return out.Close()
-}
-
-// modeBits are the permission and special bits a materialized file keeps: the
-// 0777 permissions plus setuid, setgid and the sticky bit, so a directory like
-// /tmp stays 1777 and a setuid binary keeps its bit — tools that run as a
-// non-root user during a RUN (apt's _apt, say) need the real permissions.
-const modeBits = os.ModePerm | os.ModeSetuid | os.ModeSetgid | os.ModeSticky
-
-// copyTree recursively copies the directory src to dst (files, directories and
-// symlinks), creating dst. Modes are set with Chmod, not through the create
-// mode, so they survive the umask and keep the special bits. Special files are
-// skipped, as the image unpacker skips them.
-func copyTree(src, dst string) error {
-	return filepath.WalkDir(src, func(p string, d os.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		rel, err := filepath.Rel(src, p)
-		if err != nil {
-			return err
-		}
-		target := filepath.Join(dst, rel)
-		fi, err := d.Info()
-		if err != nil {
-			return err
-		}
-		switch {
-		case d.IsDir():
-			if err := os.MkdirAll(target, 0o700); err != nil {
-				return err
-			}
-			return os.Chmod(target, fi.Mode()&modeBits)
-		case fi.Mode()&os.ModeSymlink != 0:
-			tgt, err := os.Readlink(p)
-			if err != nil {
-				return err
-			}
-			os.Remove(target)
-			return os.Symlink(tgt, target)
-		case fi.Mode().IsRegular():
-			if err := copyFileMode(p, target, fi.Mode().Perm()); err != nil {
-				return err
-			}
-			return os.Chmod(target, fi.Mode()&modeBits)
-		default:
-			return nil // sockets, devices, fifos: skipped
-		}
-	})
-}
-
-func copyFileMode(src, dst string, perm os.FileMode) error {
-	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
-		return err
-	}
-	in, err := os.Open(src)
-	if err != nil {
-		return err
-	}
-	defer in.Close()
-	out, err := os.OpenFile(dst, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, perm|0o600)
-	if err != nil {
-		return err
-	}
-	if _, err := io.Copy(out, in); err != nil {
 		out.Close()
 		return err
 	}

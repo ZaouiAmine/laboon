@@ -225,7 +225,7 @@ func buildStage(ctx context.Context, opt Options, work string, idx int, st stage
 	switch {
 	case done[st.from] != nil: // FROM a prior stage
 		src := done[st.from]
-		if err := copyTree(src.root, root); err != nil {
+		if err := hostfs.CopyTree(src.root, root); err != nil {
 			return nil, fmt.Errorf("build: stage %d base %q: %w", idx, st.from, err)
 		}
 		cfg = *src.cfg
@@ -245,7 +245,7 @@ func buildStage(ctx context.Context, opt Options, work string, idx int, st stage
 		if err != nil {
 			return nil, fmt.Errorf("build: FROM %s: %w", st.from, err)
 		}
-		if err := copyTree(img.Root, root); err != nil {
+		if err := hostfs.CopyTree(img.Root, root); err != nil {
 			return nil, fmt.Errorf("build: stage %d base: %w", idx, err)
 		}
 		cfg = baseConfig(img.Config)

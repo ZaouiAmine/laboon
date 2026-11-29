@@ -81,7 +81,7 @@ func (f *dirFS) Create(dir core.Node, name string, spec core.CreateSpec) (core.N
 	case core.Dir:
 		err = os.Mkdir(hp, os.FileMode(spec.Mode&0o777)|0o700)
 	case core.Symlink:
-		err = os.Symlink(spec.Target, hp)
+		err = os.Symlink(hostLink(spec.Target), hp)
 	default:
 		var file *os.File
 		if file, err = os.OpenFile(hp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, os.FileMode(spec.Mode&0o777)|0o600); file != nil {
@@ -136,7 +136,7 @@ func (n *dirNode) Stat() (core.Attr, error) {
 		a.Nlink = 1
 	}
 	if a.Kind == core.Symlink {
-		a.Target, _ = os.Readlink(n.fs.hp(n.p))
+		a.Target, _ = n.Readlink()
 	}
 	return a, nil
 }
@@ -192,7 +192,10 @@ func (n *dirNode) times(u core.AttrUpdate) (time.Time, time.Time, error) {
 	return at, mt, nil
 }
 
-func (n *dirNode) Readlink() (string, error) { return os.Readlink(n.fs.hp(n.p)) }
+func (n *dirNode) Readlink() (string, error) {
+	t, err := os.Readlink(n.fs.hp(n.p))
+	return guestLink(t), err
+}
 
 func (n *dirNode) Open(flags int) (core.File, error) {
 	f, err := os.OpenFile(n.fs.hp(n.p), flags, 0)

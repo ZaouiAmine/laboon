@@ -28,6 +28,11 @@ const (
 	hostModes    = true
 )
 
+// hostLink and guestLink map a Linux symlink target to the one a host symlink
+// holds and back; a unix symlink holds it as is.
+func hostLink(t string) string  { return t }
+func guestLink(t string) string { return t }
+
 // hostTyped is the guest mode, type bits included, the host keeps for hp
 // beside the file itself; a unix host file carries its own.
 func hostTyped(string) (uint32, bool) { return 0, false }

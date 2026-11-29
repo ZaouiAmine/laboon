@@ -35,6 +35,11 @@ const (
 	hostModes    = false
 )
 
+// hostLink and guestLink map a Linux symlink target to the one an NTFS symlink
+// holds and back (winfs.go).
+func hostLink(t string) string  { return HostLink(t) }
+func guestLink(t string) string { return GuestLink(t) }
+
 // hostTyped is the guest mode, type bits included, WinFS keeps for hp in its
 // side table: a symlink, fifo or socket it made, or a mode it was given.
 func hostTyped(hp string) (uint32, bool) {

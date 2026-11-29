@@ -18,8 +18,11 @@ package hostfs
 
 import (
 	"fmt"
+	"os"
 	"strconv"
 	"strings"
+
+	"github.com/samyfodil/laboon/core"
 )
 
 const escBase = 0xf000
@@ -121,4 +124,57 @@ func ParseEntry(line string) (Entry, bool) {
 		e.Uid, e.Gid = uint32(u), uint32(g)
 	}
 	return e, true
+}
+
+// HostLink is the target an NTFS symlink holds for the Linux target t: each
+// component escaped as a name is, joined with backslashes, so GuestLink reads
+// back t exactly, a backslash or colon in it included.
+func HostLink(t string) string {
+	parts := strings.Split(t, "/")
+	for i, p := range parts {
+		parts[i] = EscapeName(p)
+	}
+	return strings.Join(parts, `\`)
+}
+
+// GuestLink is the Linux target of an NTFS symlink holding t.
+func GuestLink(t string) string {
+	parts := strings.Split(t, `\`)
+	for i, p := range parts {
+		parts[i] = UnescapeName(p)
+	}
+	return strings.Join(parts, "/")
+}
+
+// rootOverrides reads the <root>.lcmeta of a rootfs laid out for NTFS as the
+// overrides a Layer over root keeps, keyed by slash host path: an S_IFLNK
+// entry types its placeholder as a symlink, any other carries its mode, and
+// an owner other than root's is kept. It is nil for a root without one.
+func rootOverrides(root string) map[string]*core.Override {
+	b, err := os.ReadFile(root + MetaSuffix)
+	if err != nil {
+		return nil
+	}
+	m := map[string]*core.Override{}
+	for _, line := range strings.Split(string(b), "\n") {
+		e, ok := ParseEntry(line)
+		if !ok {
+			continue
+		}
+		o := &core.Override{}
+		if e.Mode&0o170000 == 0o120000 {
+			o.Special, o.Kind = true, core.Symlink
+		} else {
+			o.Mode, o.HasMode = e.Mode&0o7777, true
+		}
+		if e.Uid != 0 || e.Gid != 0 {
+			o.Uid, o.Gid, o.HasOwner = e.Uid, e.Gid, true
+		}
+		parts := strings.Split(e.Path, "/")
+		for i, p := range parts {
+			parts[i] = EscapeName(p)
+		}
+		m[clean(strings.Join(parts, "/"))] = o
+	}
+	return m
 }

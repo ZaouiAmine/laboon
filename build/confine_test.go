@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/samyfodil/laboon/core"
 	"github.com/samyfodil/laboon/filesystems/hostfs"
 	"github.com/samyfodil/laboon/internal/namespace"
 )
@@ -82,14 +83,14 @@ func TestCopyPreservesSymlink(t *testing.T) {
 	if err := copyThroughVFS(srcNS, "tree", dstNS, "/tree", nil, nil); err != nil {
 		t.Fatalf("copy tree: %v", err)
 	}
-	fi, err := os.Lstat(filepath.Join(dst, "tree", "link"))
+	loc, err := dstNS.Resolve("/tree/link", false)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if fi.Mode()&os.ModeSymlink == 0 {
+	if loc.Node.Kind() != core.Symlink {
 		t.Fatal("symlink in a copied tree was dereferenced, not preserved")
 	}
-	tgt, err := os.Readlink(filepath.Join(dst, "tree", "link"))
+	tgt, err := loc.Node.Readlink()
 	if err != nil || tgt != "/etc/passwd" {
 		t.Fatalf("preserved symlink target = %q, %v; want /etc/passwd", tgt, err)
 	}
