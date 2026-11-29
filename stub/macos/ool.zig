@@ -19,6 +19,8 @@ extern "c" fn mmap(addr: ?*anyopaque, len: usize, prot: c_int, flags: c_int, fd:
 extern "c" fn mprotect(addr: *anyopaque, len: usize, prot: c_int) c_int;
 extern "c" fn munmap(addr: *anyopaque, len: usize) c_int;
 extern "c" fn sys_icache_invalidate(start: *anyopaque, len: usize) void;
+extern "c" fn mach_task_self() u32;
+extern "c" fn mach_vm_read_overwrite(task: u32, addr: u64, size: u64, data: u64, out: *u64) c_int;
 
 pub const MAX = 32; // instructions at a time
 const PAGE: usize = tstate.page;
@@ -99,6 +101,24 @@ pub fn run(mc: *std.c.mcontext_t, words: []const u32, start: u64, jit: bool, hol
     return true;
 }
 
+// ready readies the thread's page to run a copy of an instruction at start
+// from, one within a RIP-relative displacement's reach (near): what runs out
+// of line can then fail only to have the page protected.
+pub fn ready(start: u64, near_: bool) bool {
+    const sl = &mine;
+    if (sl.page != 0 and near_ and !near(sl.page, start)) {
+        _ = munmap(@ptrFromInt(sl.page), PAGE);
+        sl.page = 0;
+    }
+    if (sl.page == 0) {
+        const hint: ?*anyopaque = if (near_) @ptrFromInt((start -| (1 << 30)) & ~@as(u64, PAGE - 1)) else null;
+        const p = mmap(hint, PAGE, 3, 0x1002, -1, 0) orelse return false; // MAP_PRIVATE|MAP_ANON
+        if (@intFromPtr(p) == std.math.maxInt(usize)) return false;
+        sl.page = @intFromPtr(p);
+    }
+    return !near_ or near(sl.page, start);
+}
+
 // runX64 makes the thread resume at a copy of code, the guest's
 // x86-64 instruction at start, its RIP-relative displacement at at (0: none),
 // an int3 after it; false if it cannot run out of line. A copy with a
@@ -106,34 +126,19 @@ pub fn run(mc: *std.c.mcontext_t, words: []const u32, start: u64, jit: bool, hol
 pub fn runX64(mc: *std.c.mcontext_t, code: []const u8, at: u32, start: u64, hold: u64) bool {
     const sl = &mine;
     if (code.len == 0 or code.len > 15 or (at != 0 and at + 4 > code.len)) return false;
-    if (sl.page != 0 and at != 0 and !near(sl.page, start)) {
-        _ = munmap(@ptrFromInt(sl.page), PAGE);
-        sl.page = 0;
-    }
-    if (sl.page == 0) {
-        const hint: ?*anyopaque = if (at != 0) @ptrFromInt((start -| (1 << 30)) & ~@as(u64, PAGE - 1)) else null;
-        const p = mmap(hint, PAGE, 3, 0x1002, -1, 0) orelse return false;
-        if (@intFromPtr(p) == std.math.maxInt(usize)) return false;
-        sl.page = @intFromPtr(p);
-    }
+    if (!ready(start, at != 0)) return false;
     var out: [16]u8 = undefined;
     @memcpy(out[0..code.len], code);
     if (at != 0) {
         // The operand's address stays the guest's: the displacement moves by
         // as much as the instruction does.
-        if (!near(sl.page, start)) return false;
         const d: i64 = std.mem.readInt(i32, code[at..][0..4], .little);
         const nd = d + @as(i64, @bitCast(start -% sl.page));
         if (nd < std.math.minInt(i32) or nd > std.math.maxInt(i32)) return false;
         std.mem.writeInt(i32, out[at..][0..4], @intCast(nd), .little);
     }
     out[code.len] = 0xcc;
-    const dst: [*]u8 = @ptrFromInt(sl.page);
-    if (!std.mem.eql(u8, dst[0 .. code.len + 1], out[0 .. code.len + 1])) {
-        if (mprotect(@ptrFromInt(sl.page), PAGE, 3) != 0) return false;
-        @memcpy(dst[0 .. code.len + 1], out[0 .. code.len + 1]);
-        if (mprotect(@ptrFromInt(sl.page), PAGE, 5) != 0) return false;
-    }
+    if (!place(out[0 .. code.len + 1])) return false;
     sl.exits[0] = start + code.len;
     sl.start = start;
     sl.n = @intCast(code.len);
@@ -141,6 +146,135 @@ pub fn runX64(mc: *std.c.mcontext_t, code: []const u8, at: u32, start: u64, hold
     sl.jit = false;
     sl.holds = .{ hold, 0 };
     tstate.setPc(mc, sl.page);
+    return true;
+}
+
+fn place(out: []const u8) bool {
+    const dst: [*]u8 = @ptrFromInt(mine.page);
+    if (std.mem.eql(u8, dst[0..out.len], out)) return true;
+    if (mprotect(@ptrFromInt(mine.page), PAGE, 3) != 0) return false;
+    @memcpy(dst[0..out.len], out);
+    return mprotect(@ptrFromInt(mine.page), PAGE, 5) == 0;
+}
+
+// A near call, decoded: where it goes, and where it returns to.
+pub const Call = struct { target: u64, ret: u64 };
+pub const CallOf = union(enum) { call: Call, fault, no };
+
+// callOf decodes code, the x86-64 instruction at start, as the near call it
+// is (E8, FF /2), from the thread's registers in mc and the memory its
+// operand names: fault, an operand it cannot read; no, no call this runs.
+pub fn callOf(code: []const u8, start: u64, mc: *const std.c.mcontext_t) CallOf {
+    const s = &mc.ss;
+    const regs = [16]u64{ s.rax, s.rcx, s.rdx, s.rbx, s.rsp, s.rbp, s.rsi, s.rdi, s.r8, s.r9, s.r10, s.r11, s.r12, s.r13, s.r14, s.r15 };
+    var i = callPrefixes(code);
+    var rex: u8 = 0;
+    if (i < code.len and code[i] & 0xf0 == 0x40) {
+        rex = code[i];
+        i += 1;
+    }
+    if (i >= code.len) return .no;
+    const end = start + code.len;
+    if (code[i] == 0xe8) {
+        if (i + 5 != code.len) return .no;
+        const d: i32 = std.mem.readInt(i32, code[i + 1 ..][0..4], .little);
+        return .{ .call = .{ .target = end +% @as(u64, @bitCast(@as(i64, d))), .ret = end } };
+    }
+    if (code[i] != 0xff or i + 1 >= code.len) return .no;
+    const m = code[i + 1];
+    if ((m >> 3) & 7 != 2) return .no;
+    const mod = m >> 6;
+    const rm: u4 = @truncate(m & 7);
+    const b: u4 = @truncate((rex & 1) << 3);
+    if (mod == 3) return if (i + 2 == code.len) .{ .call = .{ .target = regs[rm | b], .ret = end } } else .no;
+    var p = i + 2;
+    var ea: u64 = 0;
+    var rip = false;
+    var disp32 = false; // a displacement of 32 bits with mod 0: rip-relative, or a SIB with no base
+    if (rm == 4) {
+        if (p >= code.len) return .no;
+        const sib = code[p];
+        p += 1;
+        const index: u4 = @truncate(((sib >> 3) & 7) | ((rex & 2) << 2));
+        if (index != 4) ea = regs[index] << @truncate(sib >> 6);
+        if (sib & 7 == 5 and mod == 0) disp32 = true else ea +%= regs[@as(u4, @truncate(sib & 7)) | b];
+    } else if (rm == 5 and mod == 0) {
+        rip = true;
+        disp32 = true;
+    } else ea = regs[rm | b];
+    var disp: i64 = 0;
+    if (mod == 1) {
+        if (p + 1 > code.len) return .no;
+        disp = @as(i8, @bitCast(code[p]));
+        p += 1;
+    } else if (mod == 2 or disp32) {
+        if (p + 4 > code.len) return .no;
+        disp = std.mem.readInt(i32, code[p..][0..4], .little);
+        p += 4;
+    }
+    if (p != code.len) return .no;
+    ea +%= @bitCast(disp);
+    if (rip) ea +%= end;
+    var t: u64 = 0;
+    var got: u64 = 0;
+    if (mach_vm_read_overwrite(mach_task_self(), ea, 8, @intFromPtr(&t), &got) != 0 or got != 8) return .fault;
+    return .{ .call = .{ .target = t, .ret = end } };
+}
+
+// runCall runs call c, the guest's at start, out of line: its return address
+// pushed where it pushes it, the thread going on at its target. hold is kept
+// meanwhile.
+pub fn runCall(mc: *std.c.mcontext_t, c: Call, start: u64, hold: u64) bool {
+    const sl = &mine;
+    if (!ready(start, false)) return false;
+    var out: [16]u8 = .{ 0xff, 0x35, 2, 0, 0, 0, 0xcc, 0, 0, 0, 0, 0, 0, 0, 0, 0 }; // push qword [rip+2]; int3; its return address
+    std.mem.writeInt(u64, out[8..16], c.ret, .little);
+    if (!place(&out)) return false;
+    sl.exits[0] = c.target;
+    sl.start = start;
+    sl.n = 6;
+    sl.nexit = 1;
+    sl.jit = false;
+    sl.holds = .{ hold, 0 };
+    tstate.setPc(mc, sl.page);
+    return true;
+}
+
+// nearCall reports whether the x86-64 instruction code is a near call
+// (E8, FF /2), which runCall runs.
+pub fn nearCall(code: []const u8) bool {
+    var i = callPrefixes(code);
+    if (i < code.len and code[i] & 0xf0 == 0x40) i += 1;
+    if (i >= code.len) return false;
+    return code[i] == 0xe8 or (code[i] == 0xff and i + 1 < code.len and (code[i + 1] >> 3) & 7 == 2);
+}
+
+// callPrefixes is how many of code's prefixes change nothing a near call
+// does in 64-bit mode: CS, DS (notrack), ES and SS, and BND.
+fn callPrefixes(code: []const u8) usize {
+    var i: usize = 0;
+    while (i < code.len) : (i += 1) {
+        switch (code[i]) {
+            0x2e, 0x3e, 0x26, 0x36, 0xf2 => {},
+            else => return i,
+        }
+    }
+    return i;
+}
+
+// relocatable reports whether the x86-64 instruction code runs the same
+// from anywhere, its RIP-relative displacement moved: all but a call (E8,
+// FF /2, FF /3), whose return address is where it ran.
+pub fn relocatable(code: []const u8) bool {
+    var i: usize = 0;
+    while (i < code.len) : (i += 1) {
+        switch (code[i]) {
+            0x26, 0x2e, 0x36, 0x3e, 0x64, 0x65, 0x66, 0x67, 0xf0, 0xf2, 0xf3, 0x40...0x4f => continue,
+            0xe8, 0x9a => return false,
+            0xff => return i + 1 >= code.len or (code[i + 1] >> 3) & 7 != 2 and (code[i + 1] >> 3) & 7 != 3,
+            else => return true,
+        }
+    }
     return true;
 }
 
@@ -268,7 +402,7 @@ fn branch(w: u32) ?Branch {
 
 // movable reports whether instruction w, no branch of those, runs the same
 // from anywhere.
-fn movable(w: u32) bool {
+pub fn movable(w: u32) bool {
     if (w & 0xfc000000 == 0x94000000) return false; // BL
     if (w & 0xfe000000 == 0xd6000000) return false; // BR, BLR, RET, ERET
     if (w & 0x1f000000 == 0x10000000) return false; // ADR, ADRP

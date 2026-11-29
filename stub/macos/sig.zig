@@ -111,7 +111,6 @@ const LC_SIGSTOP: u64 = 0x4c430011;
 const LC_SIGTAKE: u64 = 0x4c430012;
 const LC_SIGSETTLE: u64 = 0x4c430013;
 const LC_SIGFAULT: u64 = 0x4c430014;
-const LC_INSN: u64 = 0x4c43002c;
 const LC_SIGRAISE: u64 = 0x4c430015;
 
 // Linux signals.
@@ -1979,9 +1978,17 @@ fn onFault(dsig_in: c_int, si: *std.c.siginfo_t, ctx: ?*anyopaque) callconv(.C) 
 // line, a window that cannot run so its first instruction alone.
 fn step(mc: *std.c.mcontext_t, st: *const wx.Step) bool {
     if (!tstate.arm64) {
-        if (runX64(mc, st.start, st.hold)) return true;
+        const code = st.code[0..st.n];
+        if (st.call) switch (ool.callOf(code, st.start, mc)) {
+            .call => |c| if (ool.runCall(mc, c, st.start, st.hold)) return true,
+            .fault => {
+                // Run in place, it reads its operand and faults so.
+                wx.letGo(st.hold);
+                return true;
+            },
+            .no => {},
+        } else if (ool.runX64(mc, code, st.at, st.start, st.hold)) return true;
         wx.letGo(st.hold);
-        if (st.jit != 0) return wx.ownJit(st.jit);
         return st.again;
     }
     if (st.fail) |r| {
@@ -1996,21 +2003,8 @@ fn step(mc: *std.c.mcontext_t, st: *const wx.Step) bool {
     }
     if (ool.run(mc, st.words[0..st.n], st.start, false, st.hold)) return true;
     wx.letGo(st.hold);
-    if (st.jit != 0) return wx.ownJit(st.jit);
     if (st.again) return true;
     return st.n > 1 and ool.run(mc, st.words[0..1], st.start, false, 0);
-}
-
-// runX64 runs the x86-64 instruction at pc out of line, as decoded by the
-// supervisor (LC_INSN: its length | where its RIP-relative displacement
-// starts << 8).
-fn runX64(mc: *std.c.mcontext_t, pc: u64, hold: u64) bool {
-    const r = codeCall(LC_INSN, .{ pc, 0, 0, 0, 0, 0 });
-    const n: usize = @intCast(r & 0xff);
-    if (n == 0 or n > 15) return false;
-    var code: [15]u8 = undefined;
-    @memcpy(code[0..n], @as([*]const u8, @ptrFromInt(pc))[0..n]);
-    return ool.runX64(mc, code[0..n], @intCast((r >> 8) & 0xff), pc, hold);
 }
 
 // x86Esr gives an x86-64 page fault (its error code err, at far) the shape of

@@ -77,6 +77,7 @@ const X86 = !tstate.arm64;
 const SITE: u64 = if (X86) 2 else 4; // an x86-64 syscall (0f 05) and its trap, ud2 (0f 0b)
 const LC_ANON_SITES: u64 = 0x4c430029;
 const LC_ANON_LEARN: u64 = 0x4c43002a;
+const LC_INSN: u64 = 0x4c43002c;
 const ENOMEM: i64 = 12;
 
 const VM_FLAGS_ANYWHERE: c_int = 1;
@@ -575,14 +576,15 @@ pub const Verdict = enum { other, handled, retry, real, step, attach, wait, hot,
 // Step is what a fault asks of the thread for a store into code (step):
 // words, the guest's instructions at start, to run out of line (ool.zig),
 // hold kept meanwhile, and whether the store may run again in place instead
-// (again) or, its page stopped, only once the page is MAP_JIT (jit); or,
-// with fail, the store exclusive to fail, its status register taking 1 and
-// the guest going on after it. attach: hold, for the run out of
+// (again); or, with fail, the store exclusive to fail, its status register
+// taking 1 and the guest going on after it. attach: hold, for the run out of
 // line the store is part of to keep. retry: handled, a store that may lose to
 // a thread running its page (ool.tried). In: whether the fault is the
 // thread's run out of line (from_slot), the stub's own (own), or a store that
-// ran again in place and lost (lost). On x86-64 only start, hold and jit: the
-// one instruction there runs out of line (sig.zig, runX64).
+// ran again in place and lost (lost). On x86-64 the one instruction at start
+// runs out of line instead of words: its n bytes in code, where its
+// RIP-relative displacement starts (at, 0 for none), or a near call (call),
+// run as its push (x86Insn).
 pub const Step = struct {
     words: [ool.MAX]u32 = undefined,
     n: u32 = 0,
@@ -590,7 +592,9 @@ pub const Step = struct {
     fail: ?u5 = null,
     hold: u64 = 0,
     again: bool = false,
-    jit: u64 = 0,
+    code: [15]u8 = undefined,
+    at: u8 = 0,
+    call: bool = false,
     gen: u32 = 0,
     id: service.Page = .{ .obj = 0, .off = 0 },
     from_slot: bool = false,
@@ -673,34 +677,43 @@ pub fn fault(esr: u32, far: u64, pc: u64, st: *Step) Verdict {
 // to run out of line: the page stops running, and the next fetch from it has
 // it rewritten from its new bytes, so what the store wrote runs only once its
 // syscalls are trapped. A store exclusive, whose loop would lose its monitor
-// to every other thread's stop of the page, makes the page MAP_JIT instead
-// (selfWrite), as a store that cannot run out of line does after (ownJit).
+// to every other thread's stop of the page, and a store that cannot run out
+// of line make the page MAP_JIT instead (selfWrite), the page still running
+// with its traps: a stop would put its svcs back for good.
 fn ownStore(page: u64, p: u64, pc: u64, st: *Step) Verdict {
-    const w = if (X86) 0 else @as(*const u32, @ptrFromInt(pc)).*;
-    if (!X86 and ool.storeExclusive(w)) return if (selfWrite(page)) .handled else .real;
+    if (X86) {
+        if (!x86Insn(pc, st)) return if (selfWrite(page)) .handled else .real;
+    } else {
+        const w = @as(*const u32, @ptrFromInt(pc)).*;
+        if (ool.storeExclusive(w) or !ool.movable(w) or !ool.ready(pc, false)) return if (selfWrite(page)) .handled else .real;
+        st.words[0] = w;
+        st.n = 1;
+        st.start = pc;
+    }
     const id = memOf(page);
     if (!stop(page, p)) return .real;
-    st.words[0] = w;
-    st.n = 1;
-    st.start = pc;
     st.hold = holdMem(id);
-    st.jit = page;
     return .step;
 }
 
-// ownJit makes page, stopped for a store from its own code that could not run
-// out of line (ownStore), a MAP_JIT page, for the store to run in place.
-pub fn ownJit(page: u64) bool {
-    lock();
-    defer unlock();
-    if (running.contains(page) or find(page) == null) return true;
-    jitted.put(gpa, page, {}) catch return false;
-    if (jit.protect(page, PAGE, PROT_READ | PROT_WRITE | PROT_EXEC) != 0) {
-        _ = jitted.remove(page);
-        return false;
-    }
-    cut(page, page + PAGE);
-    return true;
+// x86Insn puts the x86-64 instruction at pc in st, as the supervisor decodes
+// it (LC_INSN: its length | where its RIP-relative displacement starts << 8),
+// and reports whether it runs out of line: a near call as its push, as no
+// copy of it pushes where it was, any other call not at all; the thread's
+// page made ready for it.
+fn x86Insn(pc: u64, st: *Step) bool {
+    const r = sig.codeCall(LC_INSN, .{ pc, 0, 0, 0, 0, 0 });
+    const n: u32 = @intCast(r & 0xff);
+    const at: u8 = @truncate(r >> 8);
+    if (n == 0 or n > st.code.len or (at != 0 and at + 4 > n)) return false;
+    const insn = st.code[0..n];
+    @memcpy(insn, @as([*]const u8, @ptrFromInt(pc))[0..n]);
+    st.call = ool.nearCall(insn);
+    if (!st.call and !ool.relocatable(insn)) return false;
+    st.n = n;
+    st.at = at;
+    st.start = pc;
+    return ool.ready(pc, !st.call and at != 0);
 }
 
 // storeHeld readies a write at pc into memory id at addr, just taken out of
@@ -720,8 +733,7 @@ fn storeHeld(id: ObjPage, addr: u64, pc: u64, st: *Step) Verdict {
     }
     if (!st.lost) return .retry;
     if (X86) {
-        st.n = 1;
-        st.start = pc;
+        if (!x86Insn(pc, st)) return .handled;
         st.hold = holdMem(id);
         st.again = true;
         return .step;
@@ -1360,15 +1372,19 @@ fn thawIn(lo: u64, hi: u64) void {
 // page cools and the store runs out of line. A store exclusive no trapped
 // load exclusive ran the window of fails, and its window is learned.
 fn selfStore(page: u64, p: u64, pc: u64, st: *Step) Verdict {
-    const w = if (X86) 0 else @as(*const u32, @ptrFromInt(pc)).*;
-    if (!X86 and ool.storeExclusive(w)) {
-        learnExcl(page, pc, w);
-        st.fail = ool.statusReg(w);
-        return .step;
+    if (X86) {
+        if (!x86Insn(pc, st)) return .real;
+    } else {
+        const w = @as(*const u32, @ptrFromInt(pc)).*;
+        if (ool.storeExclusive(w)) {
+            learnExcl(page, pc, w);
+            st.fail = ool.statusReg(w);
+            return .step;
+        }
+        st.words[0] = w;
+        st.n = 1;
+        st.start = pc;
     }
-    st.words[0] = w;
-    st.n = 1;
-    st.start = pc;
     const id = memOf(page);
     if (!cool(page, p)) return .real;
     st.hold = holdMem(id);
