@@ -26,6 +26,7 @@ func TestReadOnlyMount(t *testing.T) {
 	}
 	old := time.Unix(1700000000, 0)
 	files := []string{filepath.Join(host, "f"), filepath.Join(host, "d", "f")}
+	modes := map[string]os.FileMode{}
 	for _, f := range files {
 		if err := os.WriteFile(f, []byte("original"), 0o644); err != nil {
 			t.Fatal(err)
@@ -33,6 +34,11 @@ func TestReadOnlyMount(t *testing.T) {
 		if err := os.Chtimes(f, old, old); err != nil {
 			t.Fatal(err)
 		}
+		fi, err := os.Stat(f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		modes[f] = fi.Mode()
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()
@@ -52,7 +58,7 @@ func TestReadOnlyMount(t *testing.T) {
 			t.Fatal(err)
 		}
 		b, _ := os.ReadFile(f)
-		if string(b) != "original" || fi.Mode().Perm() != 0o644 || !fi.ModTime().Equal(old) {
+		if string(b) != "original" || fi.Mode() != modes[f] || !fi.ModTime().Equal(old) {
 			t.Errorf("host %s changed: %q mode %v mtime %v", f, b, fi.Mode(), fi.ModTime())
 		}
 	}
