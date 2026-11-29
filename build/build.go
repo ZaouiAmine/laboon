@@ -575,7 +575,11 @@ func (b *builder) copy(in Instruction) (v1.Layer, error) {
 	// Resolve sources confined to their root and write the layer confined to the
 	// step directory, both through the vfs, so COPY/ADD cannot escape the build
 	// context or a prior stage via a symlink or "..".
-	srcNS := namespace.NewNamespace(hostfs.NewDirFS(srcRoot))
+	srcFS := hostfs.NewDirFS(srcRoot)
+	if in.Flags["from"] != "" {
+		srcFS = hostfs.RootfsDir(srcRoot)
+	}
+	srcNS := namespace.NewNamespace(srcFS)
 	dstNS := namespace.NewNamespace(hostfs.NewDirFS(upper))
 	// .dockerignore applies to the build context, not a --from stage.
 	var ignore *ignoreMatcher

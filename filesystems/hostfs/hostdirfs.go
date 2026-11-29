@@ -146,6 +146,15 @@ func Dir(root string) core.FileSystem {
 	return d
 }
 
+// RootfsDir is Dir over a root laboon laid out itself, such as a build stage's
+// root: what its host files cannot hold (a symlink kept as a placeholder file,
+// a guest mode or owner) is read from the root's sidecar, as for a guest root.
+func RootfsDir(root string) core.FileSystem {
+	d := Dir(root).(*HostDirFS)
+	d.LoadSidecar()
+	return d
+}
+
 // RootDir is the host directory f is rooted at, which the sandbox recovers to
 // set up a host-directory guest root (its ephemeral upper and darwin exec).
 func (f *HostDirFS) RootDir() string { return f.root }
