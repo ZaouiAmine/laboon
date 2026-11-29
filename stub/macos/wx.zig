@@ -17,9 +17,12 @@
 //
 // A write to a page that runs makes it stop running, its svcs put back, and
 // writable again: what is written there runs only once rewritten too, and
-// the guest reads back what it wrote. A page whose own code writes into it can
-// never alternate so -- no one protection both runs that instruction and lets
-// it write -- and becomes a MAP_JIT page with the traps it has: self-modifying
+// the guest reads back what it wrote. A store a page's own code makes into it
+// cannot alternate so -- no one protection both runs that instruction and lets
+// it write -- and runs out of line (ool.zig) instead, the page stopped, so
+// what it wrote runs only once rewritten too. A store exclusive, whose loop
+// would lose its monitor to every stop of the page, and a store that cannot
+// run out of line make the page MAP_JIT with the traps it has: self-modifying
 // code gets the read+write+execute it asked for (jit.zig), and what it writes
 // there runs unrewritten.
 //
@@ -572,12 +575,13 @@ pub const Verdict = enum { other, handled, retry, real, step, attach, wait, hot,
 // Step is what a fault asks of the thread for a store into code (step):
 // words, the guest's instructions at start, to run out of line (ool.zig),
 // hold kept meanwhile, and whether the store may run again in place instead
-// (again); or, with fail, the store exclusive to fail, its status register
-// taking 1 and the guest going on after it. attach: hold, for the run out of
+// (again) or, its page stopped, only once the page is MAP_JIT (jit); or,
+// with fail, the store exclusive to fail, its status register taking 1 and
+// the guest going on after it. attach: hold, for the run out of
 // line the store is part of to keep. retry: handled, a store that may lose to
 // a thread running its page (ool.tried). In: whether the fault is the
 // thread's run out of line (from_slot), the stub's own (own), or a store that
-// ran again in place and lost (lost). On x86-64 only start and hold: the
+// ran again in place and lost (lost). On x86-64 only start, hold and jit: the
 // one instruction there runs out of line (sig.zig, runX64).
 pub const Step = struct {
     words: [ool.MAX]u32 = undefined,
@@ -586,6 +590,7 @@ pub const Step = struct {
     fail: ?u5 = null,
     hold: u64 = 0,
     again: bool = false,
+    jit: u64 = 0,
     gen: u32 = 0,
     id: service.Page = .{ .obj = 0, .off = 0 },
     from_slot: bool = false,
@@ -656,11 +661,45 @@ pub fn fault(esr: u32, far: u64, pc: u64, st: *Step) Verdict {
     }
     if (pc & ~(PAGE - 1) == page and !st.from_slot) {
         if (hot.contains(page)) return selfStore(page, p, pc, st);
-        return if (selfWrite(page)) .handled else .real;
+        return ownStore(page, p, pc, st);
     }
     const id = memOf(page);
     if (!stop(page, p)) return .real;
     return storeHeld(id, far, pc, st);
+}
+
+// ownStore readies a store a running page's own code makes into it, from pc,
+// to run out of line: the page stops running, and the next fetch from it has
+// it rewritten from its new bytes, so what the store wrote runs only once its
+// syscalls are trapped. A store exclusive, whose loop would lose its monitor
+// to every other thread's stop of the page, makes the page MAP_JIT instead
+// (selfWrite), as a store that cannot run out of line does after (ownJit).
+fn ownStore(page: u64, p: u64, pc: u64, st: *Step) Verdict {
+    const w = if (X86) 0 else @as(*const u32, @ptrFromInt(pc)).*;
+    if (!X86 and ool.storeExclusive(w)) return if (selfWrite(page)) .handled else .real;
+    const id = memOf(page);
+    if (!stop(page, p)) return .real;
+    st.words[0] = w;
+    st.n = 1;
+    st.start = pc;
+    st.hold = holdMem(id);
+    st.jit = page;
+    return .step;
+}
+
+// ownJit makes page, stopped for a store from its own code that could not run
+// out of line (ownStore), a MAP_JIT page, for the store to run in place.
+pub fn ownJit(page: u64) bool {
+    lock();
+    defer unlock();
+    if (running.contains(page) or find(page) == null) return true;
+    jitted.put(gpa, page, {}) catch return false;
+    if (jit.protect(page, PAGE, PROT_READ | PROT_WRITE | PROT_EXEC) != 0) {
+        _ = jitted.remove(page);
+        return false;
+    }
+    cut(page, page + PAGE);
+    return true;
 }
 
 // storeHeld readies a write at pc into memory id at addr, just taken out of

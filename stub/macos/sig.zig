@@ -1981,6 +1981,7 @@ fn step(mc: *std.c.mcontext_t, st: *const wx.Step) bool {
     if (!tstate.arm64) {
         if (runX64(mc, st.start, st.hold)) return true;
         wx.letGo(st.hold);
+        if (st.jit != 0) return wx.ownJit(st.jit);
         return st.again;
     }
     if (st.fail) |r| {
@@ -1995,6 +1996,7 @@ fn step(mc: *std.c.mcontext_t, st: *const wx.Step) bool {
     }
     if (ool.run(mc, st.words[0..st.n], st.start, false, st.hold)) return true;
     wx.letGo(st.hold);
+    if (st.jit != 0) return wx.ownJit(st.jit);
     if (st.again) return true;
     return st.n > 1 and ool.run(mc, st.words[0..1], st.start, false, 0);
 }
