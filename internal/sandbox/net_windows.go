@@ -389,6 +389,8 @@ func (g *dguest) socket(family, typ, proto int) int64 {
 			proto = 17
 		case typ == lxSockStream || typ == lxSockDgram:
 			return sErr(lxEPROTONOSUPPORT)
+		case typ == lxSockRaw:
+			return sErr(lxEPERM) // as Linux refuses it without CAP_NET_RAW
 		default:
 			return sErr(lxESOCKTNOSUPPORT)
 		}
