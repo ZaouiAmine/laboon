@@ -120,11 +120,19 @@ Limits:
 - A straddle page whose own code stores into it is a MAP_JIT page, so a store
   exclusive in it with a branch in its window still faults (the limit above,
   now only for self-writing pages). The same holds for any guest JIT.
-- A fork child of a high-linked arm64 `ET_EXEC` dies with SIGSEGV whatever its
-  page size: a 64 KiB-linked control fails the same way on main (found in
-  review, with hand-linked binaries). That is a separate bug of the high
-  `ET_EXEC` path, not of the straddle pages, and it is still open (see "Still
-  open"). No test covers the high `ET_EXEC` straddle path for that reason.
+- With `WithRejectRWX` a high `ET_EXEC` linked for 4 KiB does not load, though
+  it asked for no RWX segment: its straddle page has no W^X form.
+
+A fork child of a high-linked arm64 `ET_EXEC` used to die with SIGSEGV at its
+first syscall, at any page size and on main too. A fork copies the guest window
+(1 TiB up), the mappings `mem.zig` records, and the program's image as
+`procinfo` names it, which stops at the end of the segments. A PIE's islands
+after its image lie in the guest window; a program linked below it, at
+0x7000000000 say, had its islands left behind. `mem.noteImage` now keeps the
+stub's own loads, each image with its islands, and the fork copies them and
+hands the list on. `TestPage4KHigh` (`page4khi`: page4k as a static non-PIE at
+0x7000000000, arm64 only, since x86-64's small code model cannot be linked
+there) runs it natively: the straddle page, threads storing into it, a fork.
 
 ## Verification (M4, 2026-11-28)
 
@@ -147,15 +155,17 @@ Limits:
 - `TestImageRWX` patches every PT_LOAD of `signals` and `signals+musl` to RWX
   and runs them natively (threads, forks, signals: `done fails=0`); with
   `RejectRWX` they must not load.
+- `TestPage4KHigh`, above.
 - Probes: a guest `mprotect` of one page of a loader RWX region to read-only
   faults a store at it, and back to read+write and RWX works (this used to be
   an open item before). A 4 KiB-linked static PIE with a 1.1 GB bss is refused
   (exit 1); with 900 MB it loads every time, slide and all; a small one's
   `main` moves between runs.
-- `scripts/guests.sh` stages `page4kdyn` and `libm5k.so` with the musl part.
+- `scripts/guests.sh` stages `page4kdyn`, `libm5k.so` and (arm64) `page4khi`
+  with the musl part.
   The new tests fail as "not staged" until a gate's guest directory is
   restaged.
-- Full darwin/arm64 `sandbox.test` on the final commit: 249/249 top-level tests
+- Full darwin/arm64 `sandbox.test` on the final commit: 250/250 top-level tests
   pass, nothing skipped. Full darwin/amd64 (Rosetta) `sandbox.test`: everything
   passes but `TestOwnSyscall`, which fails the same way on main ("stub died:
   signal: bad system call": an x86-64 syscall the guest writes into its own
@@ -176,12 +186,6 @@ Limits:
 3. **Linux hosts with 16 or 64 KiB kernels** (Asahi, RHEL arm64 64K) have the
    same problem for 4 KiB-linked arm64 guests. There is no HVF there. The
    options are the in-stub emulation below or a KVM backend.
-4. **Fork of a high-linked arm64 `ET_EXEC`** kills the child with SIGSEGV, at
-   any page size and on main too. Next step: run a 64 KiB-linked static
-   `ET_EXEC` at 0x7000000000 that forks, under `-trace`, and compare the
-   child's fault address with the parent's layout; the fork path
-   (`sfork`, `wx.forkSave`) is the place to look.
-
 ## In-stub emulation (designed, not built)
 
 This is the general mechanism for a process that must stay in the native stub
