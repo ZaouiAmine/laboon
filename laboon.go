@@ -22,6 +22,7 @@ import (
 	"os"
 	"strings"
 
+	"github.com/samyfodil/laboon/internal/imageuser"
 	"github.com/samyfodil/laboon/internal/sandbox"
 	"github.com/samyfodil/laboon/oci"
 )
@@ -139,7 +140,7 @@ func programConfig(program string, o *options) (string, sandbox.Config, error) {
 		if root == "" {
 			root = "/"
 		}
-		user, err := resolveUser(root, o.user)
+		user, err := imageuser.Resolve(root, o.user)
 		if err != nil {
 			return "", sandbox.Config{}, err
 		}
@@ -205,7 +206,7 @@ func imageConfig(img *oci.Image, o *options) (sandbox.Config, error) {
 	if o.userSet {
 		spec = o.user // --user overrides the image's USER
 	}
-	user, err := resolveUser(img.Root, spec)
+	user, err := imageuser.Resolve(img.Root, spec)
 	if err != nil {
 		return sandbox.Config{}, err
 	}
