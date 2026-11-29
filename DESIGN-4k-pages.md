@@ -96,9 +96,14 @@ emulated, as `mprotect` hands over RWX memory the guest asks for. The host maps
 it read+write without execute. Its first instruction fetch makes it executable
 (and read-only); a store into it from another page makes it writable again. Each
 page alternates on its own, so code on one RWX page storing into data on
-another runs at full speed once both have settled. Only a page whose own code
-stores into it becomes a MAP_JIT page (`wx.selfWrite`), and from then on a
-store from it into itself runs out of line (`ool.zig`).
+another runs at full speed once both have settled. A store a page's own code
+makes into it cannot alternate so: the page stops running, its svcs put back,
+and the store runs out of line (`wx.ownStore`, `ool.zig`); the next fetch has
+the page rewritten from its new bytes, so a syscall the code wrote there is
+served as the guest's. A near call on x86-64 whose stack is in its own page
+runs as its push (`ool.runCall`). Only a store exclusive, whose loop would lose
+its monitor to every stop of the page, and a store that cannot run out of line
+make the page a MAP_JIT page (`wx.selfWrite`), with the traps it has.
 
 An earlier version mapped every such page MAP_JIT at load time. A MAP_JIT
 region is writable or executable per thread, for all its pages at once, so every
@@ -117,9 +122,14 @@ Darwin grants RWX, such a page is still mapped RWX directly.
 
 Limits:
 
-- A straddle page whose own code stores into it is a MAP_JIT page, so a store
-  exclusive in it with a branch in its window still faults (the limit above,
-  now only for self-writing pages). The same holds for any guest JIT.
+- A straddle page whose own code runs a store exclusive into it is a MAP_JIT
+  page, so a store exclusive in it with a branch in its window still faults
+  (the limit above, now only for such pages), and what is written there from
+  then on runs unrewritten. The same holds for any guest JIT.
+- Every store a page's own code makes into it stops the page and refaults its
+  next fetch, which rewrites the page through the supervisor when it holds an
+  svc: code that keeps data in its own executable page runs several times
+  slower than with MAP_JIT, as on Windows.
 - With `WithRejectRWX` a high `ET_EXEC` linked for 4 KiB does not load, though
   it asked for no RWX segment: its straddle page has no W^X form.
 
