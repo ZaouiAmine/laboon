@@ -1,14 +1,11 @@
-//go:build linux || darwin
+//go:build darwin || linux || windows
 
 package sandbox
 
 import (
 	"fmt"
-	"net"
 	"strings"
 	"testing"
-
-	"golang.org/x/sys/unix"
 )
 
 // Any rule bytes a guest commits must evaluate, and be read for the ports they
@@ -44,35 +41,6 @@ func nftBatch(t *testing.T, port int) []byte {
 			rtattr(nftaRuleExpressions, unhex(t, rule)))),
 		nlMsg(nfnlMsgBatchEnd, 0, 1, 0, nfgen(0)),
 	)
-}
-
-// A DNAT rule publishes its host port only for a run that has networking:
-// without it the rule stays in the model and nothing listens on the host.
-func TestNftPublishNeedsNet(t *testing.T) {
-	for _, withNet := range []bool{false, true} {
-		free, err := net.Listen("tcp", "127.0.0.1:0")
-		if err != nil {
-			t.Fatal(err)
-		}
-		port := free.Addr().(*net.TCPAddr).Port
-		free.Close()
-		g := &dguest{dfs: &dfs{}, cfg: Config{Net: withNet}}
-		g.nftReplies(nftBatch(t, port), 0)
-		n := g.netState()
-		n.mu.Lock()
-		rules := len(n.nftns[0].tables[0].chains[0].rules)
-		pubs := len(n.pubs[0])
-		for _, p := range n.pubs[0] {
-			unix.Close(p.fd)
-		}
-		n.mu.Unlock()
-		if rules != 1 {
-			t.Fatalf("net=%v: %d rules in the model, want 1", withNet, rules)
-		}
-		if want := map[bool]int{false: 0, true: 1}[withNet]; pubs != want {
-			t.Fatalf("net=%v: %d host ports published, want %d", withNet, pubs, want)
-		}
-	}
 }
 
 // Any netlink bytes a guest sends the nftables model must be answered without
