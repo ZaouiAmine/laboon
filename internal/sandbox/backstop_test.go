@@ -17,6 +17,7 @@ import (
 func TestNoRewriteEntrySyscall(t *testing.T) {
 	var out bytes.Buffer
 	code, err := Run(context.Background(), guestPath(t, "rawentry"), Config{
+		Args:      []string{"rawentry"},
 		Stdout:    &out,
 		Stderr:    &out,
 		NoRewrite: true,
@@ -52,7 +53,7 @@ func TestRunCancelledNotBackstop(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	w := &cancelOnWrite{cancel: cancel}
-	code, err := Run(ctx, guestPath(t, "readywait"), Config{Stdout: w, Stderr: w})
+	code, err := Run(ctx, guestPath(t, "readywait"), Config{Args: []string{"readywait"}, Stdout: w, Stderr: w})
 	if errors.Is(err, ErrKilled) || (err == nil && code == 0) {
 		t.Fatalf("code=%d err=%v, want the cancelled run's failure, not ErrKilled", code, err)
 	}
