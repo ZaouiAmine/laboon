@@ -2283,7 +2283,10 @@ func (g *dguest) applyInitDir(cfg Config) error {
 	if cfg.Dir == "" {
 		return nil
 	}
-	dir := path.Clean("/" + cfg.Dir)
+	dir, se := g.resolve(path.Clean("/"+cfg.Dir), true)
+	if se != 0 {
+		return fmt.Errorf("working directory %q: %w", cfg.Dir, lxErr(se))
+	}
 	fi, se := g.lstatGuest(dir)
 	if se != 0 {
 		return fmt.Errorf("working directory %q: %w", cfg.Dir, lxErr(se))
