@@ -42,16 +42,16 @@ func shellOrExec(in Instruction) []string {
 }
 
 // pairs parses ENV/LABEL arguments into key/value pairs, handling both the
-// "KEY=VALUE ..." form and the legacy "KEY VALUE" form, whose value is the rest
-// of the line.
+// "KEY=VALUE ..." form, whose key and value may each be quoted, and the legacy
+// "KEY VALUE" form, whose value parseLine keeps as the rest of the line.
 func pairs(args []string) [][2]string {
-	if len(args) >= 2 && !strings.Contains(args[0], "=") {
-		return [][2]string{{args[0], unquote(strings.Join(args[1:], " "))}}
+	if len(args) == 2 && !strings.Contains(args[0], "=") {
+		return [][2]string{{args[0], unquote(args[1])}}
 	}
 	var out [][2]string
 	for _, a := range args {
-		k, v, _ := strings.Cut(a, "=")
-		out = append(out, [2]string{k, unquote(v)})
+		k, v, _ := cutEq(a)
+		out = append(out, [2]string{unquote(k), unquote(v)})
 	}
 	return out
 }

@@ -408,8 +408,12 @@ func (b *builder) expand(in Instruction) Instruction {
 	out.Args = make([]string, len(in.Args))
 	for i, a := range in.Args {
 		// Expand ${VAR}, then strip the surrounding quotes docker allows around an
-		// argument (a COPY/ADD path, say). ENV/LABEL unquote the value in pairs.
-		out.Args[i] = unquote(expandVars(a, sc))
+		// argument (a COPY/ADD path, say). ENV/LABEL unquote the name and the
+		// value apart, in pairs.
+		out.Args[i] = expandVars(a, sc)
+		if !nameValueForm[in.Cmd] {
+			out.Args[i] = unquote(out.Args[i])
+		}
 	}
 	if len(in.Flags) > 0 {
 		out.Flags = make(map[string]string, len(in.Flags))
@@ -421,10 +425,14 @@ func (b *builder) expand(in Instruction) Instruction {
 }
 
 // setArg records an ARG's value in scope: a --build-arg value wins, else the
-// instruction's default, else an inherited pre-FROM value, else empty.
+// instruction's default, else an inherited pre-FROM value. An arg none of
+// them sets keeps the value an earlier ARG gave it, or stays unset, so RUN does
+// not see it, as under docker.
 func (b *builder) setArg(tok string) {
 	name, def, hasDef := parseArg(tok)
-	b.args[name] = argValue(name, def, hasDef, b.opt.BuildArgs, b.gargs)
+	if v, ok := argValue(name, def, hasDef, b.opt.BuildArgs, b.gargs); ok {
+		b.args[name] = v
+	}
 }
 
 // run interprets one instruction, returning a new image layer when it changes
@@ -509,14 +517,18 @@ func (b *builder) exec(ctx context.Context, in Instruction) (v1.Layer, error) {
 		return nil, fmt.Errorf("empty RUN")
 	}
 	upper := b.stepDir()
-	// RUN sees the ARG values as environment (docker does), with ENV winning a
-	// shared name, plus HOME unless set: the USER's home from the stage's
-	// /etc/passwd, as docker's RUN gets it, so tools that need a home — go's
-	// build cache, npm, pip — work. Both are RUN-time only, not written into the
-	// image's Env.
+	// RUN runs as the stage's USER and sees the ARG values as environment
+	// (docker does), with ENV winning a shared name, plus HOME unless set: the
+	// USER's home from the stage's /etc/passwd, as docker's RUN gets it, so
+	// tools that need a home — go's build cache, npm, pip — work. Both are
+	// RUN-time only, not written into the image's Env.
 	env := b.cfg.Env
 	for _, k := range sortedKeys(b.args) {
 		env = ensureEnv(env, k, b.args[k])
+	}
+	user, err := imageuser.Resolve(b.root, b.cfg.User)
+	if err != nil {
+		return nil, err
 	}
 	home, err := imageuser.Home(b.root, b.cfg.User)
 	if err != nil {
@@ -528,6 +540,7 @@ func (b *builder) exec(ctx context.Context, in Instruction) (v1.Layer, error) {
 		RootFS: sandbox.HostRoot(b.root),
 		Upper:  upper,
 		Dir:    b.cfg.WorkingDir,
+		User:   user,
 		Net:    b.opt.Net,
 		Stdout: b.opt.Stdout,
 		Stderr: b.opt.Stderr,

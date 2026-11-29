@@ -268,6 +268,11 @@ func parseLine(s string, line int) (*Instruction, error) {
 		ins.Args = []string{rest}
 	case nameValueForm[cmd]:
 		ins.Args = splitWords(rest)
+		if cmd != "ARG" && len(ins.Args) >= 2 && !strings.Contains(ins.Args[0], "=") {
+			// The legacy "ENV KEY value" form: the value is the rest of the line,
+			// its whitespace kept as written.
+			ins.Args = []string{ins.Args[0], strings.TrimLeft(rest[len(ins.Args[0]):], " \t")}
+		}
 	default:
 		ins.Args = strings.Fields(rest)
 	}

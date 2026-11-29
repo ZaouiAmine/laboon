@@ -16,7 +16,8 @@ import (
 // TestBuildArgsAndHome builds a Dockerfile using ARG before FROM, in a stage
 // (several per line, quoted, overridden and supplied by --build-arg), and
 // checks that RUN sees the values while the image config keeps none of them;
-// and that RUN's HOME follows the USER's passwd entry unless ENV sets it.
+// and that RUN runs as the USER, with HOME from its passwd entry unless ENV
+// sets it.
 func TestBuildArgsAndHome(t *testing.T) {
 	ctx := context.Background()
 	if _, err := oci.Pull(ctx, "alpine:3.20", oci.Options{}); err != nil {
@@ -31,12 +32,15 @@ ARG FROMCLI
 ARG LATER=${N}-later
 ENV KEEP=$N
 RUN printf '%s|%s|%s|%s|%s\n' "$MSG" "$N" "$GLOBAL" "$FROMCLI" "$LATER" > /args.txt
+ARG NODEF SQ='$N'
+RUN printf '%s|%s\n' "${NODEF-UNSET}" "$SQ" > /unset.txt
 RUN printf '%s\n' "$HOME" > /home-root.txt
 RUN adduser -D -h /srv/apphome app
 USER app
 RUN printf '%s\n' "$HOME" > /tmp/home-app.txt
+RUN mkdir "$HOME/.cache" && echo "$(id -u) $(stat -c %u "$HOME/.cache")" > /tmp/uid-app.txt
 USER 4242
-RUN printf '%s\n' "$HOME" > /tmp/home-uid.txt
+RUN printf '%s\n' "$HOME" > /tmp/home-uid.txt && id -u > /tmp/uid-num.txt
 ENV HOME=/custom
 RUN printf '%s\n' "$HOME" > /tmp/home-env.txt
 `
@@ -57,9 +61,12 @@ RUN printf '%s\n' "$HOME" > /tmp/home-env.txt
 	}
 	for file, want := range map[string]string{
 		"args.txt":         "hello world|7|g|cli|7-later",
+		"unset.txt":        "UNSET|$N",
 		"home-root.txt":    "/root",
 		"tmp/home-app.txt": "/srv/apphome",
 		"tmp/home-uid.txt": "/",
+		"tmp/uid-app.txt":  "1000 1000",
+		"tmp/uid-num.txt":  "4242",
 		"tmp/home-env.txt": "/custom",
 	} {
 		if got := strings.TrimSpace(fileBody(t, img, file)); got != want {
@@ -76,7 +83,7 @@ RUN printf '%s\n' "$HOME" > /tmp/home-env.txt
 	for _, e := range cf.Config.Env {
 		k, _, _ := strings.Cut(e, "=")
 		switch k {
-		case "MSG", "N", "GLOBAL", "FROMCLI", "LATER", "UNDECLARED":
+		case "MSG", "N", "GLOBAL", "FROMCLI", "LATER", "UNDECLARED", "NODEF", "SQ":
 			t.Errorf("ARG %s persisted into the image Env: %v", k, cf.Config.Env)
 		}
 	}

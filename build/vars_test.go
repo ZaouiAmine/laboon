@@ -1,8 +1,11 @@
 package build
 
 import (
+	"fmt"
 	"strings"
 	"testing"
+
+	v1 "github.com/google/go-containerregistry/pkg/v1"
 )
 
 func TestExpandVars(t *testing.T) {
@@ -25,6 +28,11 @@ func TestExpandVars(t *testing.T) {
 		{"$", "$"},
 		{"${unterminated", "${unterminated"},
 		{"a$b_c", "a"}, // $b_c is one name, unset -> empty
+		{`SQ='$FOO'`, `SQ='$FOO'`},
+		{`'${FOO}'x$FOO`, `'${FOO}'xbar`},
+		{`DQ="$FOO"`, `DQ="bar"`},
+		{`"it's $FOO"`, `"it's bar"`},
+		{`"say \"$FOO\""`, `"say \"bar\""`},
 	}
 	for _, c := range cases {
 		if got := expandVars(c.in, scope); got != c.want {
@@ -62,6 +70,36 @@ func TestArgScope(t *testing.T) {
 	}
 	if _, ok := s["UNDECLARED"]; ok {
 		t.Error("an undeclared --build-arg leaked into the scope")
+	}
+	s = argScope(global, nil, nil)
+	if v, ok := s["UNSET"]; ok {
+		t.Errorf("UNSET = %q; an arg with no default and no --build-arg stays unset", v)
+	}
+}
+
+// TestPairsQuoting covers a quoted LABEL key, a single-quoted value kept
+// literal, and the legacy ENV form, whose value keeps its inner whitespace.
+func TestPairsQuoting(t *testing.T) {
+	ins, err := Parse(strings.NewReader("FROM scratch\n" +
+		`LABEL "com.example.vendor"="ACME Inc" plain=v` + "\n" +
+		"ENV LEG a   b\n" +
+		`ENV SQ='$Y' DQ="x y"` + "\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := &builder{cfg: &v1.Config{}, args: map[string]string{"Y": "yy"}}
+	for i, want := range [][][2]string{
+		{{"com.example.vendor", "ACME Inc"}, {"plain", "v"}},
+		{{"LEG", "a   b"}},
+		{{"SQ", "$Y"}, {"DQ", "x y"}},
+	} {
+		got := pairs(b.expand(ins[i+1]).Args)
+		if fmt.Sprint(got) != fmt.Sprint(want) {
+			t.Errorf("%s %q: pairs = %q, want %q", ins[i+1].Cmd, ins[i+1].Args, got, want)
+		}
+	}
+	if n, d, _ := parseArg(expandVars(`SQ='$Y'`, b.scope())); n != "SQ" || d != "$Y" {
+		t.Errorf("ARG SQ='$Y' = %q=%q, want SQ=$Y", n, d)
 	}
 }
 
