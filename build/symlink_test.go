@@ -26,9 +26,11 @@ func TestCopyFromStageSymlink(t *testing.T) {
 COPY link /link
 FROM scratch
 COPY --from=a /link /l2
+COPY --from=a / /all/
 `
 	img := buildCtxImage(t, df, dir, "laboon-fromlink:1")
 	assertSymlink(t, img, "l2", "/etc/passwd")
+	assertSymlink(t, img, "all/link", "/etc/passwd")
 }
 
 func buildCtxImage(t *testing.T, df, dir, tag string) v1.Image {
@@ -54,11 +56,23 @@ func buildCtxImage(t *testing.T, df, dir, tag string) v1.Image {
 // to want.
 func assertSymlink(t *testing.T, img v1.Image, p, want string) {
 	t.Helper()
+	hdr := entries(t, img)[p]
+	if hdr == nil {
+		t.Fatalf("%s missing from the image", p)
+	}
+	if hdr.Typeflag != tar.TypeSymlink || hdr.Linkname != want {
+		t.Fatalf("%s = type %q link %q; want symlink %q", p, hdr.Typeflag, hdr.Linkname, want)
+	}
+}
+
+// entries is the last header for each path in img's layers.
+func entries(t *testing.T, img v1.Image) map[string]*tar.Header {
+	t.Helper()
 	layers, err := img.Layers()
 	if err != nil {
 		t.Fatal(err)
 	}
-	var hdr *tar.Header
+	m := map[string]*tar.Header{}
 	for _, l := range layers {
 		rc, err := l.Uncompressed()
 		if err != nil {
@@ -73,16 +87,9 @@ func assertSymlink(t *testing.T, img v1.Image, p, want string) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if strings.TrimPrefix(h.Name, "./") == p {
-				hdr = h
-			}
+			m[strings.TrimSuffix(strings.TrimPrefix(h.Name, "./"), "/")] = h
 		}
 		rc.Close()
 	}
-	if hdr == nil {
-		t.Fatalf("%s missing from the image", p)
-	}
-	if hdr.Typeflag != tar.TypeSymlink || hdr.Linkname != want {
-		t.Fatalf("%s = type %q link %q; want symlink %q", p, hdr.Typeflag, hdr.Linkname, want)
-	}
+	return m
 }
