@@ -17,6 +17,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 
 	"golang.org/x/sys/unix"
 
@@ -275,8 +276,8 @@ func Run(ctx context.Context, path string, cfg Config) (int, error) {
 	}
 
 	done := make(chan struct{})
-	if cfg.RejectRWX {
-		newChannel(mem, 0, 0, done, nil).page.alive = layoutRejectRWX // how the first stub loads (execLayout)
+	if l := runLayout(cfg); l != 0 {
+		newChannel(mem, 0, 0, done, nil).page.alive = l // how the first stub loads (execLayout)
 	}
 
 	// The shared run state (filesystem + process table) outlives any one guest
@@ -527,9 +528,10 @@ func Run(ctx context.Context, path string, cfg Config) (int, error) {
 			return code, nil // exit_group from a thread other than the main one
 		}
 		if ee, ok := waitErr.(*exec.ExitError); ok {
-			if ws, ok := ee.Sys().(unix.WaitStatus); ok && ws.Signaled() {
-				// A signal here is the Seatbelt backstop killing a guest whose
-				// syscall was never rewritten (the macOS analog of SIGSYS).
+			if ws, ok := ee.Sys().(syscall.WaitStatus); ok && ws.Signaled() && (ws.Signal() == syscall.SIGKILL || ws.Signal() == syscall.SIGSYS) {
+				// A syscall that reached Darwin unrewritten: the Seatbelt
+				// profile kills a call it does not list, and Darwin raises
+				// SIGSYS for a number it has no call for.
 				return 0, ErrKilled
 			}
 		}

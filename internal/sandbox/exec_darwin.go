@@ -72,7 +72,7 @@ func (g *dguest) execve(dirfd int64, pathAddr, argvAddr, envpAddr uint64, flags 
 	// process execing a native target; any other combination (either side HVF)
 	// respawns into a stub of the right kind.
 	respawn := (g.ps.forked || g.ps.threads > 1 || g.ps.shared || targetHvf || g.ps.hvf) && fs.run != nil
-	layout := execLayout(g.ps.personality, g.ps.rlim[rlimitStack].cur, g.cfg.RejectRWX)
+	layout := execLayout(g.ps.personality, g.ps.rlim[rlimitStack].cur, g.cfg)
 	fs.mu.Unlock()
 	// The stub that loads the program, this one or the fresh one on this slot,
 	// reads how to place it here.
@@ -453,22 +453,32 @@ func markSrcOwn(*execSrc, bool) {}
 // the program out (stub/macos/chan.zig): unrandomized (personality
 // ADDR_NO_RANDOMIZE), the legacy layout (ADDR_COMPAT_LAYOUT), whether the run
 // refuses writable+executable memory (Config.RejectRWX), which the loader
-// cannot ask, and the stack's rlimit in MiB from bit 8, all ones for none,
-// which sizes the gap the mmap area leaves below the stack and on arm64 makes
-// the layout legacy too.
+// cannot ask, whether the guest's syscalls stay raw (Config.NoRewrite), and the
+// stack's rlimit in MiB from bit 8, all ones for none, which sizes the gap the
+// mmap area leaves below the stack and on arm64 makes the layout legacy too.
 const (
 	layoutNorand    = 1
 	layoutCompat    = 2
 	layoutRejectRWX = 4
+	layoutNoRewrite = 8
 	layoutRlimShift = 8
 	layoutRlimInf   = 0xffffff
 )
 
-func execLayout(personality uint32, rlimStack uint64, rejectRWX bool) uint32 {
+// runLayout is the part of the layout the run's Config sets.
+func runLayout(cfg Config) uint32 {
 	var l uint32
-	if rejectRWX {
+	if cfg.RejectRWX {
 		l |= layoutRejectRWX
 	}
+	if cfg.NoRewrite {
+		l |= layoutNoRewrite
+	}
+	return l
+}
+
+func execLayout(personality uint32, rlimStack uint64, cfg Config) uint32 {
+	l := runLayout(cfg)
 	if personality&addrNoRandomize != 0 {
 		l |= layoutNorand
 	}

@@ -51,6 +51,7 @@ const UNMAPPED_DIV: u64 = if (X86) 3 else 4;
 const HUGE: u64 = PAGE * (PAGE / 8);
 const LAYOUT_COMPAT: u32 = 2; // sandbox/exec_darwin.go layoutCompat
 const LAYOUT_REJECT_RWX: u32 = 4;
+const LAYOUT_NO_REWRITE: u32 = 8;
 const LAYOUT_RLIM_INF: u32 = 0xffffff;
 
 // guest_top is where the guest's address space ends: HOST_TOP, but under Rosetta
@@ -75,10 +76,11 @@ fn randBelow(n: u64) u64 {
 }
 
 // drawLayout draws the layout for an exec from the supervisor's flags
-// (chan.LAYOUT_NORAND, LAYOUT_COMPAT, LAYOUT_REJECT_RWX, and the stack's rlimit
-// in MiB from bit 8).
+// (chan.LAYOUT_NORAND, LAYOUT_COMPAT, LAYOUT_REJECT_RWX, LAYOUT_NO_REWRITE, and
+// the stack's rlimit in MiB from bit 8).
 pub fn drawLayout(flags: u32) void {
     if (flags & LAYOUT_REJECT_RWX != 0) rwx_state.store(2, .monotonic);
+    raw_svc = flags & LAYOUT_NO_REWRITE != 0;
     const norand = flags & 1 != 0;
     const mib = flags >> 8;
     const rlim: u64 = if (mib == LAYOUT_RLIM_INF) std.math.maxInt(u64) else @as(u64, mib) << 20;
@@ -1191,6 +1193,10 @@ pub fn noteImage(lo: u64, hi: u64) void {
 // allowed, 2 refused. A run that refuses says so in the layout too (drawLayout).
 var rwx_state = std.atomic.Value(u8).init(0);
 
+// raw_svc leaves the guest's syscall instructions as they are (Config.NoRewrite):
+// each one reaches Darwin, whose Seatbelt backstop kills the guest.
+pub var raw_svc = false;
+
 // imageRwx reports whether the program being loaded may have pages both
 // writable and executable. The loader cannot ask the supervisor: it serves no
 // guest syscall.
@@ -2188,12 +2194,12 @@ pub fn forkRegions(out: *std.ArrayList(ForkRegion)) bool {
 }
 
 // ForkState heads the tables a fork child takes over.
-pub const ForkState = extern struct { brk_base: u64, brk_cur: u64, brk_end: u64, brk_hint: u64, hint_exe: u64, stack_top: u64, mmap_base: u64, legacy_base: u64, legacy: u8, rwx: u8, nvma: u32, nanon: u32, nroom: u32, ntaken: u32, nimage: u32 };
+pub const ForkState = extern struct { brk_base: u64, brk_cur: u64, brk_end: u64, brk_hint: u64, hint_exe: u64, stack_top: u64, mmap_base: u64, legacy_base: u64, legacy: u8, rwx: u8, raw_svc: u8, nvma: u32, nanon: u32, nroom: u32, ntaken: u32, nimage: u32 };
 
 // forkSave appends the tables to buf, after forkRegions; the child is the
 // same binary, so the entries go as they are.
 pub fn forkSave(buf: *std.ArrayList(u8)) bool {
-    const st = ForkState{ .brk_base = brk_base, .brk_cur = brk_cur, .brk_end = brk_end, .brk_hint = brk_hint, .hint_exe = hint_exe, .stack_top = stack_top, .mmap_base = mmap_base, .legacy_base = legacy_base, .legacy = @intFromBool(legacy), .rwx = rwx_state.load(.monotonic), .nvma = @intCast(vmas.items.len), .nanon = @intCast(anons.items.len), .nroom = @intCast(nrooms), .ntaken = @intCast(taken.items.len), .nimage = @intCast(images.items.len) };
+    const st = ForkState{ .brk_base = brk_base, .brk_cur = brk_cur, .brk_end = brk_end, .brk_hint = brk_hint, .hint_exe = hint_exe, .stack_top = stack_top, .mmap_base = mmap_base, .legacy_base = legacy_base, .legacy = @intFromBool(legacy), .rwx = rwx_state.load(.monotonic), .raw_svc = @intFromBool(raw_svc), .nvma = @intCast(vmas.items.len), .nanon = @intCast(anons.items.len), .nroom = @intCast(nrooms), .ntaken = @intCast(taken.items.len), .nimage = @intCast(images.items.len) };
     buf.appendSlice(std.mem.asBytes(&st)) catch return false;
     buf.appendSlice(std.mem.sliceAsBytes(vmas.items)) catch return false;
     buf.appendSlice(std.mem.sliceAsBytes(anons.items)) catch return false;
@@ -2230,6 +2236,7 @@ pub fn forkLoad(b: *[]const u8) bool {
     legacy_base = st.legacy_base;
     legacy = st.legacy != 0;
     rwx_state.store(st.rwx, .monotonic);
+    raw_svc = st.raw_svc != 0;
     const nv = st.nvma * @sizeOf(Vma);
     const na = st.nanon * @sizeOf(Anon);
     const nr = st.nroom * @sizeOf(Room);

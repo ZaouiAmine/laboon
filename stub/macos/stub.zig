@@ -234,17 +234,19 @@ const MAP_FAILED: ?*anyopaque = @ptrFromInt(std.math.maxInt(usize));
 // reaches no network, Mach service, sysctl or other process. Each BSD syscall,
 // Mach trap and kernel MIG routine it issues after this point is listed (the
 // MIG ones it does not call itself are libSystem's fork-child setup and the
-// kernel raising the EXC_BAD_INSTRUCTION backstop); any other call, including a
-// missed guest `svc` that reaches Darwin, is denied. The denial is graceful in
-// a release build -- the call returns EPERM (BSD) or a Mach error and the stub
-// keeps running -- so a gap in the list degrades one operation instead of
-// silently killing the program; a debug build instead SIGKILLs on denial (see
-// sb_kill), to surface a missed rewrite or an out-of-policy stub call loudly.
+// kernel raising the EXC_BAD_INSTRUCTION backstop); any other call is denied
+// with SIGKILL, which the supervisor reports as ErrKilled. That is the backstop
+// for a guest syscall the rewriter missed: Darwin takes the call number from
+// x16 (arm64) or the class in rax's top byte (x86-64), never from x8 or a Linux
+// rax, so a missed `svc #0` names whatever its x16 held and a missed `syscall`
+// names no class (SIGSYS), and either dies instead of returning an errno the
+// guest would read as its own result. x16 is set at the program's entry to a
+// number denied here (enterGuest).
 // This is the Seatbelt analog of the Linux seccomp allowlist. It bounds what
 // the whole process may ask of the kernel: the guest shares this address space,
 // so it can reach these same calls through the stub's own instructions -- the
 // boundary is this capability set, not any property of the guest's own code.
-const sb_kill = if (builtin.mode == .Debug) " (with send-signal SIGKILL)" else "";
+const sb_kill = " (with send-signal SIGKILL)";
 const seatbelt_profile: [*:0]const u8 =
     \\(version 1)
     \\(deny default)
@@ -1104,7 +1106,7 @@ fn rewriteSite(isl: *Islands, pc: u64) void {
         // (x86-64 TLS is arch_prctl, a serviced syscall). The rewrite precedes
         // guest execution, so no icache flush is needed.
         const u: *align(1) u16 = @ptrFromInt(pc);
-        if (u.* == 0x050f and @import("wx.zig").trapFile(pc)) u.* = 0x0b0f;
+        if (u.* == 0x050f and !mem.raw_svc and @import("wx.zig").trapFile(pc)) u.* = 0x0b0f;
         return;
     }
     const w: *u32 = @ptrFromInt(pc);
@@ -1112,6 +1114,7 @@ fn rewriteSite(isl: *Islands, pc: u64) void {
     const n = insn & 0x1f;
     const kind = insn & 0xffffffe0;
     if (insn != SVC0 and kind != MSR_TPIDR and !((kind == MRS_TPIDR or kind == MRS_CTR) and n != 31)) return;
+    if (insn == SVC0 and mem.raw_svc) return;
     const at = isl.next(pc) orelse {
         // No island in reach: an svc becomes a trap, served as one (wx.zig).
         if (insn == SVC0 and @import("wx.zig").trapFile(pc)) {
@@ -2293,7 +2296,10 @@ fn vdsoImage() ?struct { img: []const u8, sites: []const u32 } {
 // callback when it is nonzero; a leftover host value there made glibc call it at
 // process exit and fault (musl ignores the parameter, so only glibc was hit).
 // sp and entry are pinned to x1/x2 so clearing x0 cannot clobber the branch
-// target, matching the Linux stub's enter (stub/zig/aarch64.zig).
+// target, matching the Linux stub's enter (stub/zig/aarch64.zig). x16, which
+// no program reads at entry, is a Darwin call number the Seatbelt profile
+// denies: a missed `svc #0` before the program first writes x16 is killed,
+// not run as the indirect call (x16 = 0) whose number is x0.
 fn enterGuest(entry: u64, sp: u64) noreturn {
     ownStack();
     sig.enterGuest();
@@ -2301,6 +2307,7 @@ fn enterGuest(entry: u64, sp: u64) noreturn {
         asm volatile (
             \\ mov sp, x1
             \\ mov x0, xzr
+            \\ mov x16, #0xffff
             \\ mov x29, xzr
             \\ mov x30, xzr
             \\ br x2

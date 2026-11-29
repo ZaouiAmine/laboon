@@ -49,8 +49,9 @@ func TestRunHello(t *testing.T) {
 // fatal; it is now mediated, never executed raw, so the sandbox boundary is
 // unchanged.)
 //
-// Windows has no trap to serve a raw syscall from: its instrumentation-
-// callback backstop kills the guest.
+// Windows and macOS have no trap to serve a raw syscall from: Windows'
+// instrumentation-callback backstop kills the guest, and on macOS the raw
+// syscall reaches Darwin, whose Seatbelt profile kills the stub.
 func TestNoRewriteRunsViaTrap(t *testing.T) {
 	var stdout bytes.Buffer
 	code, err := Run(context.Background(), buildHello(t), Config{
@@ -60,7 +61,7 @@ func TestNoRewriteRunsViaTrap(t *testing.T) {
 		NoRewrite: true,
 	})
 	switch {
-	case runtime.GOOS == "windows":
+	case runtime.GOOS == "windows" || runtime.GOOS == "darwin":
 		if !errors.Is(err, ErrKilled) {
 			t.Fatalf("code=%d err=%v, want ErrKilled (the backstop kills a raw syscall)", code, err)
 		}
