@@ -20,6 +20,7 @@ import (
 
 	"github.com/samyfodil/laboon/core"
 	"github.com/samyfodil/laboon/filesystems/hostfs"
+	"github.com/samyfodil/laboon/internal/imageuser"
 	"github.com/samyfodil/laboon/internal/namespace"
 	"github.com/samyfodil/laboon/internal/rewrite"
 	"github.com/samyfodil/laboon/internal/sandbox"
@@ -62,7 +63,7 @@ func Build(ctx context.Context, dockerfile io.Reader, opt Options) (v1.Hash, err
 	// FROM ${BASE} and FROM --platform=${P} work. The predefined args seed the
 	// scope; a declared global arg (or --build-arg) overlays them.
 	gargs := predefinedArgs(opt.Platform)
-	for k, v := range argScope(global, opt.BuildArgs) {
+	for k, v := range argScope(global, opt.BuildArgs, gargs) {
 		gargs[k] = v
 	}
 	for i := range stages {
@@ -423,14 +424,7 @@ func (b *builder) expand(in Instruction) Instruction {
 // instruction's default, else an inherited pre-FROM value, else empty.
 func (b *builder) setArg(tok string) {
 	name, def, hasDef := parseArg(tok)
-	switch {
-	case b.opt.BuildArgs[name] != "":
-		b.args[name] = b.opt.BuildArgs[name]
-	case hasDef:
-		b.args[name] = def
-	default:
-		b.args[name] = b.gargs[name] // "" if not a pre-FROM arg
-	}
+	b.args[name] = argValue(name, def, hasDef, b.opt.BuildArgs, b.gargs)
 }
 
 // run interprets one instruction, returning a new image layer when it changes
@@ -489,8 +483,8 @@ func (b *builder) run(ctx context.Context, in Instruction) (v1.Layer, error) {
 		}
 		return nil, nil
 	case "ARG":
-		if len(in.Args) == 1 {
-			b.setArg(in.Args[0])
+		for _, tok := range in.Args {
+			b.setArg(expandVars(tok, b.scope()))
 		}
 		return nil, nil
 	case "ONBUILD":
@@ -516,16 +510,21 @@ func (b *builder) exec(ctx context.Context, in Instruction) (v1.Layer, error) {
 	}
 	upper := b.stepDir()
 	// RUN sees the ARG values as environment (docker does), with ENV winning a
-	// shared name, plus HOME=/root (where docker's RUN points it) unless set, so
-	// tools that need a home — go's build cache, npm, pip — work. Both are RUN-time
-	// only, not written into the image's Env.
+	// shared name, plus HOME unless set: the USER's home from the stage's
+	// /etc/passwd, as docker's RUN gets it, so tools that need a home — go's
+	// build cache, npm, pip — work. Both are RUN-time only, not written into the
+	// image's Env.
 	env := b.cfg.Env
 	for _, k := range sortedKeys(b.args) {
 		env = ensureEnv(env, k, b.args[k])
 	}
+	home, err := imageuser.Home(b.root, b.cfg.User)
+	if err != nil {
+		return nil, err
+	}
 	code, err := sandbox.Run(ctx, argv[0], sandbox.Config{
 		Args:   argv,
-		Env:    ensureEnv(env, "HOME", "/root"),
+		Env:    ensureEnv(env, "HOME", home),
 		RootFS: sandbox.HostRoot(b.root),
 		Upper:  upper,
 		Dir:    b.cfg.WorkingDir,

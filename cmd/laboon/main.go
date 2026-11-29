@@ -37,7 +37,7 @@ func buildCmd(args []string) {
 	target := fs.String("target", "", "build only up to this named stage (default: the last stage)")
 	net := fs.Bool("net", false, "allow RUN steps to use the network")
 	var buildArgs mountList
-	fs.Var(&buildArgs, "build-arg", "set a build-time ARG as NAME=VALUE (repeatable)")
+	fs.Var(&buildArgs, "build-arg", "set a build-time ARG as NAME=VALUE, or NAME to take it from the environment (repeatable)")
 	noCache := fs.Bool("no-cache", false, "do not reuse cached layers from previous builds")
 	cacheDir := fs.String("cache", "", "build layer cache directory (default: <user cache>/laboon/build)")
 	fs.Usage = func() {
@@ -79,7 +79,14 @@ func buildCmd(args []string) {
 	}
 	bargs := map[string]string{}
 	for _, kv := range buildArgs {
-		k, v, _ := strings.Cut(kv, "=")
+		k, v, ok := strings.Cut(kv, "=")
+		if !ok {
+			// A bare NAME takes its value from this environment, as docker's
+			// does, and is left unset when the environment has none.
+			if v, ok = os.LookupEnv(k); !ok {
+				continue
+			}
+		}
 		bargs[k] = v
 	}
 	plans := planCache()

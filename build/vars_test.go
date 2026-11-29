@@ -1,6 +1,9 @@
 package build
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 func TestExpandVars(t *testing.T) {
 	scope := map[string]string{"FOO": "bar", "EMPTY": "", "V": "1.2"}
@@ -50,7 +53,7 @@ func TestArgScope(t *testing.T) {
 		{Cmd: "ARG", Args: []string{"BASE=alpine:3.20"}},
 		{Cmd: "ARG", Args: []string{"UNSET"}},
 	}
-	s := argScope(global, map[string]string{"UNSET": "overridden", "UNDECLARED": "ignored"})
+	s := argScope(global, map[string]string{"UNSET": "overridden", "UNDECLARED": "ignored"}, nil)
 	if s["BASE"] != "alpine:3.20" {
 		t.Errorf("BASE = %q, want the default", s["BASE"])
 	}
@@ -59,6 +62,56 @@ func TestArgScope(t *testing.T) {
 	}
 	if _, ok := s["UNDECLARED"]; ok {
 		t.Error("an undeclared --build-arg leaked into the scope")
+	}
+}
+
+// TestArgScopeForms covers several args in one ARG, a default built from an
+// earlier arg, an explicitly empty --build-arg, and a predefined arg
+// re-declared without a default.
+func TestArgScopeForms(t *testing.T) {
+	global := []Instruction{
+		{Cmd: "ARG", Args: []string{"A=1", `B="two words"`}},
+		{Cmd: "ARG", Args: []string{"C=${A}-x", "EMPTIED=default"}},
+		{Cmd: "ARG", Args: []string{"TARGETARCH"}},
+	}
+	s := argScope(global, map[string]string{"EMPTIED": ""}, map[string]string{"TARGETARCH": "arm64"})
+	want := map[string]string{"A": "1", "B": "two words", "C": "1-x", "EMPTIED": "", "TARGETARCH": "arm64"}
+	for k, v := range want {
+		if got, ok := s[k]; !ok || got != v {
+			t.Errorf("%s = %q (set %v), want %q", k, got, ok, v)
+		}
+	}
+}
+
+func TestSplitWords(t *testing.T) {
+	for _, c := range []struct {
+		in   string
+		want []string
+	}{
+		{`A=1 B=2`, []string{"A=1", "B=2"}},
+		{`MSG="hello  world" X='a b'`, []string{`MSG="hello  world"`, `X='a b'`}},
+		{`Q="say \"hi\" now"`, []string{`Q="say \"hi\" now"`}},
+		{`K a\ b c`, []string{"K", `a\ b`, "c"}},
+	} {
+		if got := splitWords(c.in); strings.Join(got, "|") != strings.Join(c.want, "|") {
+			t.Errorf("splitWords(%q) = %q, want %q", c.in, got, c.want)
+		}
+	}
+}
+
+// TestParseArgQuotedSpaces checks that an ARG/ENV/LABEL value quoted around
+// spaces stays one word, where it used to split into two (and the ARG was
+// dropped).
+func TestParseArgQuotedSpaces(t *testing.T) {
+	ins, err := Parse(strings.NewReader("FROM scratch\nARG MSG=\"hello world\" N=2\nENV GREETING \"hi there\"\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := ins[1].Args; len(got) != 2 || got[0] != `MSG="hello world"` || got[1] != "N=2" {
+		t.Errorf("ARG args = %q", got)
+	}
+	if p := pairs(ins[2].Args); len(p) != 1 || p[0] != [2]string{"GREETING", "hi there"} {
+		t.Errorf("ENV pairs = %q", p)
 	}
 }
 

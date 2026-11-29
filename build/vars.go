@@ -1,6 +1,7 @@
 package build
 
 import (
+	"maps"
 	"runtime"
 	"strings"
 )
@@ -45,25 +46,39 @@ func unquote(s string) string {
 }
 
 // argScope resolves the pre-FROM (global) ARG instructions into a name->value
-// map: a --build-arg value wins, else the declared default, else empty. Only
-// declared args appear, so an undeclared --build-arg is ignored.
-func argScope(global []Instruction, buildArgs map[string]string) map[string]string {
+// map: a --build-arg value wins (even an empty one), else the declared default
+// with the earlier args substituted into it, else inherited (a predefined arg),
+// else empty. Only declared args appear, so an undeclared --build-arg is
+// ignored.
+func argScope(global []Instruction, buildArgs, inherited map[string]string) map[string]string {
 	m := map[string]string{}
+	scope := maps.Clone(inherited)
+	if scope == nil {
+		scope = map[string]string{}
+	}
 	for _, in := range global {
-		if in.Cmd != "ARG" || len(in.Args) == 0 {
+		if in.Cmd != "ARG" {
 			continue
 		}
-		name, def, hasDef := parseArg(in.Args[0])
-		switch {
-		case buildArgs[name] != "":
-			m[name] = buildArgs[name]
-		case hasDef:
-			m[name] = def
-		default:
-			m[name] = ""
+		for _, tok := range in.Args {
+			name, def, hasDef := parseArg(expandVars(tok, scope))
+			m[name] = argValue(name, def, hasDef, buildArgs, inherited)
+			scope[name] = m[name]
 		}
 	}
 	return m
+}
+
+// argValue is an ARG's value in docker's precedence: --build-arg, then the
+// declared default, then the inherited value.
+func argValue(name, def string, hasDef bool, buildArgs, inherited map[string]string) string {
+	if v, ok := buildArgs[name]; ok {
+		return v
+	}
+	if hasDef {
+		return def
+	}
+	return inherited[name]
 }
 
 // expandVars substitutes $name and ${name} (with the ${name:-default} and

@@ -263,10 +263,57 @@ func parseLine(s string, line int) (*Instruction, error) {
 		// Not a JSON exec array — e.g. a shell test `RUN [ -f x ] && ...`. Fall
 		// through to shell form, as docker does when the JSON parse fails.
 	}
-	if shellForm[cmd] {
+	switch {
+	case shellForm[cmd]:
 		ins.Args = []string{rest}
-	} else {
+	case nameValueForm[cmd]:
+		ins.Args = splitWords(rest)
+	default:
 		ins.Args = strings.Fields(rest)
 	}
 	return ins, nil
+}
+
+// nameValueForm names the instructions whose arguments are name=value words,
+// where a quoted value may hold spaces (ARG MSG="hello world").
+var nameValueForm = map[string]bool{"ARG": true, "ENV": true, "LABEL": true}
+
+// splitWords splits s at unquoted whitespace, keeping the quotes (and any
+// backslash escapes) in each word for the value's own unquoting, so a quoted
+// value keeps its spaces exactly.
+func splitWords(s string) []string {
+	var words []string
+	var quote byte
+	start := -1
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case quote != 0:
+			if c == '\\' && quote == '"' && i+1 < len(s) {
+				i++
+			} else if c == quote {
+				quote = 0
+			}
+			continue
+		case c == ' ' || c == '\t':
+			if start >= 0 {
+				words = append(words, s[start:i])
+				start = -1
+			}
+			continue
+		}
+		if start < 0 {
+			start = i
+		}
+		switch c {
+		case '"', '\'':
+			quote = c
+		case '\\':
+			i++
+		}
+	}
+	if start >= 0 {
+		words = append(words, s[start:])
+	}
+	return words
 }
