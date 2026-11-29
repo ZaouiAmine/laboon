@@ -786,6 +786,8 @@ type dfile struct {
 	pinLower bool                    // the O_PATH pin is a regular file in a layer below a union's writable top, never written in place
 	pinUp    atomic.Pointer[os.File] // pinLower: the private copy the first write reopen made, which every later reopen opens
 	pinCopy  atomic.Pointer[dfile]   // pinLower without pathFD: the same private copy, of pinned
+
+	devUp atomic.Pointer[core.File] // a device opened in a lower layer: a handle on its copy-up, which replaces hf for its metadata
 }
 
 // dirent is one entry of a merged (upper over lower) directory listing.
@@ -2156,8 +2158,8 @@ func (g *dguest) fdStatOf(d *dfile) (lxStat, lxErrno) {
 		}
 		return nodeStat(a, d.mem.vn.ID()), 0
 	}
-	if d.hf != nil { // a host-backed file: fstat through its vfs handle, not the raw fd
-		info, err := d.hf.Stat()
+	if h := d.metaFile(); h != nil { // a host-backed file: fstat through its vfs handle, not the raw fd
+		info, err := h.Stat()
 		if err != nil {
 			return lxStat{}, osErrno(err)
 		}

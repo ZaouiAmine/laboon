@@ -692,17 +692,21 @@ type attrTarget struct {
 // own object directly. An unnamed (O_TMPFILE/memfd) file is always its own
 // object. A backend regular file (d.hf and d.vf set) is changed in place when it is the
 // writable top — opened for writing, which the overlay has already copied up, or
-// a rootless run where the host is the authority. Everything else routes through
-// the Namespace: a read-only lower-backed fd (so it copies up), an O_PATH fd, a
-// pathname, and a device or other special (no d.vf; a writable open copies none
-// up), whose mode and owner live on the overlay placeholder, never on the shared
-// host device.
+// a rootless run where the host is the authority. A special (a device, fifo or
+// socket node) is changed in place when its own node is the writable top: a
+// writable open copies none up, so a lower one routes through the Namespace,
+// which copies it up, and its mode and owner never reach a shared host device
+// serving it. Everything else routes through the Namespace: a read-only
+// lower-backed fd (so it copies up), an O_PATH fd and a pathname.
 func (g *dguest) fdInPlace(d *dfile) bool {
 	if d == nil || !d.held() {
 		return false
 	}
 	if d.fx.unnamed {
 		return true
+	}
+	if d.vf == nil && d.sn != nil {
+		return d.devUp.Load() != nil || core.WritableInPlace(d.sn)
 	}
 	if d.hf == nil || d.vf == nil {
 		return false
@@ -712,12 +716,19 @@ func (g *dguest) fdInPlace(d *dfile) bool {
 
 // inPlaceTarget is the in-place target for an open file (see fdInPlace).
 func (g *dguest) inPlaceTarget(d *dfile) (attrTarget, lxErrno) {
-	if d.hf != nil {
-		info, err := d.hf.Stat()
+	if h := d.metaFile(); h != nil {
+		info, err := h.Stat()
 		if err != nil {
 			return attrTarget{}, osErrno(err)
 		}
 		return attrTarget{fi: info}, 0
+	}
+	if d.sn != nil {
+		a, err := d.sn.Stat()
+		if err != nil {
+			return attrTarget{}, osErrno(err)
+		}
+		return attrTarget{fi: core.FileInfo(path.Base(d.name()), a, d.sn.ID())}, 0
 	}
 	fi, err := hostfs.FileStat(d.f)
 	if err != nil {
@@ -727,12 +738,20 @@ func (g *dguest) inPlaceTarget(d *dfile) (attrTarget, lxErrno) {
 }
 
 // setAttrAt changes node n of fsys, which fails with EROFS on a read-only
-// mount, as Linux refuses any change through one.
-func setAttrAt(fsys core.FileSystem, n core.Node, u core.AttrUpdate) error {
+// mount, as Linux refuses any change through one. The open devices of n still
+// on a lower layer's node move onto n's copy-up, which the change is made on
+// (copiedUp).
+func (g *dguest) setAttrAt(fsys core.FileSystem, n core.Node, u core.AttrUpdate) error {
 	if core.IsReadOnly(fsys) {
 		return syscall.EROFS
 	}
-	return n.SetAttr(u)
+	if err := n.SetAttr(u); err != nil {
+		return err
+	}
+	if core.WritableInPlace(n) {
+		g.ov.copiedUp(n)
+	}
+	return nil
 }
 
 // inPlaceSetAttr applies u to an open file's own object without re-resolving a
@@ -745,8 +764,14 @@ func (g *dguest) inPlaceSetAttr(d *dfile, t attrTarget, u core.AttrUpdate) lxErr
 	if d.roMount {
 		return lxEROFS
 	}
-	if d.hf != nil {
-		if err := d.hf.SetAttr(u); err != nil {
+	if h := d.metaFile(); h != nil {
+		if err := h.SetAttr(u); err != nil {
+			return osErrno(err)
+		}
+		return 0
+	}
+	if d.sn != nil {
+		if err := d.sn.SetAttr(u); err != nil {
 			return osErrno(err)
 		}
 		return 0
@@ -812,7 +837,7 @@ func (g *dguest) fchmodat(dirfd int64, pathAddr uint64, mode uint32, flags int64
 			return sErr(lxEOPNOTSUPP)
 		}
 		m := mode & 0o7777
-		if err := setAttrAt(loc.FS, loc.Node, core.AttrUpdate{Mode: &m}); err != nil {
+		if err := g.setAttrAt(loc.FS, loc.Node, core.AttrUpdate{Mode: &m}); err != nil {
 			return sErr(osErrno(err))
 		}
 		g.notify(gp, inAttrib, 0)
@@ -864,7 +889,7 @@ func (g *dguest) fchmod(fd int64, mode uint32) int64 {
 			return sErr(osErrno(err))
 		}
 		m := mode & 0o7777
-		if err := setAttrAt(loc.FS, loc.Node, core.AttrUpdate{Mode: &m}); err != nil {
+		if err := g.setAttrAt(loc.FS, loc.Node, core.AttrUpdate{Mode: &m}); err != nil {
 			return sErr(osErrno(err))
 		}
 		g.notify(d.name(), inAttrib, 0)
@@ -935,7 +960,7 @@ func (g *dguest) fchownat(dirfd int64, pathAddr uint64, uid, gid uint32, flags i
 		if !isSym {
 			u.Mode = &perm
 		}
-		if err := setAttrAt(loc.FS, loc.Node, u); err != nil {
+		if err := g.setAttrAt(loc.FS, loc.Node, u); err != nil {
 			return sErr(osErrno(err))
 		}
 		g.notify(gp, inAttrib, 0)
@@ -1033,7 +1058,7 @@ func (g *dguest) utimensat(dirfd int64, pathAddr, timesAddr uint64, flags int64)
 			m := TsNano(ts[1])
 			u.Mtime = &m
 		}
-		if err := setAttrAt(loc.FS, loc.Node, u); err != nil {
+		if err := g.setAttrAt(loc.FS, loc.Node, u); err != nil {
 			return sErr(osErrno(err))
 		}
 		g.notify(gp, inAttrib, 0)

@@ -105,3 +105,18 @@ func (d *dfile) hostDevIno() (dev, ino uint64) {
 	}
 	return 0, 0
 }
+
+// guestDevIno is the open file's identity as its fstat reports it: a special's
+// or a regular file's vfs node's (the overlay's, kept across copy-up), else the
+// handle's (hostDevIno).
+func (d *dfile) guestDevIno() (dev, ino uint64) {
+	if d.sn != nil {
+		id := d.sn.ID()
+		return id.Dev, id.Ino
+	}
+	if d.vf != nil && d.vn != nil {
+		id := d.vn.ID()
+		return id.Dev, id.Ino
+	}
+	return d.hostDevIno()
+}

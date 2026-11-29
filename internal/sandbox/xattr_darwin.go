@@ -102,7 +102,7 @@ func (g *dguest) xattr(op, kind uint64, a [6]uint64) int64 {
 // inPlaceFd is the host descriptor an fd-level xattr change acts on, when the
 // change belongs on the open object itself (fdInPlace).
 func (g *dguest) inPlaceFd(d *dfile) (int, bool) {
-	if !g.fdInPlace(d) {
+	if !g.fdInPlace(d) || d.vf == nil && d.sn != nil {
 		return -1, false
 	}
 	return d.hostFd()

@@ -10,7 +10,9 @@
 // mknod char and block devices whose guest numbers differ from any host device
 // laboon may back them with, then check that every stat form reports the guest's
 // own type and major:minor: by name, by an O_PATH and a read fd, after rename,
-// through a hard link, after a chmod, and in the root overlay, /tmp and a tmpfs.
+// through a hard link, after a chmod, once unlinked and reopened through
+// /proc/self/fd, and in the root overlay, /tmp and a tmpfs. An image's device
+// opened before the copy-up a chmod makes follows it there.
 // argv[1..] are extra paths of nodes already in the image, as "path:c|b|p:maj:min";
 // "image" instead makes those devices under /img. Prints MKNODRDEV-OK.
 
@@ -65,6 +67,64 @@ static void byFd(const char *what, int fd, const char *p, int blk, unsigned ma, 
 	if (fstatat(fd, "", &st, AT_EMPTY_PATH) != 0) { printf("BAD %s %s: %s\n", w, p, strerror(errno)); bad++; } else wantStat(w, p, &st, blk, ma, mi);
 	snprintf(w, sizeof w, "statx-empty[%s]", what);
 	if (statx(fd, "", AT_EMPTY_PATH, STATX_BASIC_STATS, &sx) != 0) { printf("BAD %s %s: %s\n", w, p, strerror(errno)); bad++; } else wantStatx(w, p, &sx, blk, ma, mi);
+}
+
+static void mk(const char *p, int blk, unsigned ma, unsigned mi);
+
+// fdIno checks /proc/self/fdinfo's ino for fd is the inode its fstat reports.
+static void fdIno(const char *what, int fd, const char *p) {
+	char q[64], buf[512];
+	snprintf(q, sizeof q, "/proc/self/fdinfo/%d", fd);
+	int f = open(q, O_RDONLY);
+	ssize_t n = f < 0 ? -1 : read(f, buf, sizeof buf - 1);
+	if (f >= 0) close(f);
+	struct stat st;
+	char *s = n > 0 ? (buf[n] = 0, strstr(buf, "ino:")) : NULL;
+	unsigned long ino = 0;
+	if (!s || sscanf(s, "ino: %lu", &ino) != 1 || fstat(fd, &st) != 0 || ino != (unsigned long)st.st_ino) {
+		printf("BAD fdinfo ino[%s] %s: %lu, fstat %lu\n", what, p, ino, s ? (unsigned long)st.st_ino : 0UL);
+		bad++;
+	}
+}
+
+static void wantMode(const char *what, int fd, const char *p, unsigned mode, int uid, int gid) {
+	struct stat a, b;
+	if (stat(p, &a) != 0 || fstat(fd, &b) != 0 || (a.st_mode & 07777) != mode || (b.st_mode & 07777) != mode ||
+		(uid >= 0 && (a.st_uid != (unsigned)uid || b.st_uid != (unsigned)uid || a.st_gid != (unsigned)gid || b.st_gid != (unsigned)gid))) {
+		printf("BAD %s %s: stat mode=%o %u:%u fstat mode=%o %u:%u, want %o\n", what, p, a.st_mode & 07777, a.st_uid, a.st_gid,
+			b.st_mode & 07777, b.st_uid, b.st_gid, mode);
+		bad++;
+	}
+}
+
+// unlinked checks a device whose name is gone: its fd, and a reopen of it
+// through /proc/self/fd, keep the guest's mode and number, a change through the
+// fd applies, and a 1:7 keeps failing writes as /dev/full does.
+static void unlinked(const char *d) {
+	char p[256];
+	snprintf(p, sizeof p, "%s/gone", d);
+	mk(p, 0, 1, 7);
+	int fd = open(p, O_RDWR);
+	if (fd < 0) { printf("BAD open %s: %s\n", p, strerror(errno)); bad++; return; }
+	if (unlink(p) != 0) { printf("BAD unlink %s: %s\n", p, strerror(errno)); bad++; }
+	byFd("unlinked", fd, p, 0, 1, 7);
+	fdIno("unlinked", fd, p);
+	struct stat st;
+	if (fstat(fd, &st) != 0 || (st.st_mode & 07777) != 0640) { printf("BAD unlinked %s: mode %o\n", p, st.st_mode & 07777); bad++; }
+	char pfd[64];
+	snprintf(pfd, sizeof pfd, "/proc/self/fd/%d", fd);
+	int ro = open(pfd, O_RDWR);
+	if (ro < 0) { printf("BAD reopen unlinked %s: %s\n", p, strerror(errno)); bad++; close(fd); return; }
+	byFd("reopen-unlinked", ro, p, 0, 1, 7);
+	if (fstat(ro, &st) != 0 || (st.st_mode & 07777) != 0640) { printf("BAD reopen unlinked %s: mode %o\n", p, st.st_mode & 07777); bad++; }
+	char z = 1;
+	if (write(ro, &z, 1) != -1 || errno != ENOSPC) { printf("BAD reopen unlinked %s: write to 1:7 did not fail ENOSPC\n", p); bad++; }
+	if (fchmod(fd, 0600) != 0) { printf("BAD fchmod unlinked %s: %s\n", p, strerror(errno)); bad++; }
+	else if (fstat(fd, &st) != 0 || (st.st_mode & 07777) != 0600) { printf("BAD fstat unlinked %s after fchmod: mode %o\n", p, st.st_mode & 07777); bad++; }
+	if (fchown(fd, 5, 6) != 0) { printf("BAD fchown unlinked %s: %s\n", p, strerror(errno)); bad++; }
+	else if (fstat(fd, &st) != 0 || st.st_uid != 5 || st.st_gid != 6) { printf("BAD fstat unlinked %s after fchown: %u:%u\n", p, st.st_uid, st.st_gid); bad++; }
+	close(ro);
+	close(fd);
 }
 
 static void mk(const char *p, int blk, unsigned ma, unsigned mi) {
@@ -148,6 +208,7 @@ static void dir(const char *d) {
 	int rc2 = open(c2, O_WRONLY);
 	if (rc2 < 0) { printf("BAD open %s: %s\n", c2, strerror(errno)); bad++; } else { byFd("write+rename", rc2, c2, 0, 1, 7); close(rc2); }
 	close(pc); close(pb); close(pu); close(rc);
+	unlinked(d);
 }
 
 int main(int argc, char **argv) {
@@ -182,9 +243,21 @@ int main(int argc, char **argv) {
 		int fd = open(p, O_PATH);
 		if (fd < 0) { printf("BAD open O_PATH %s: %s\n", p, strerror(errno)); bad++; continue; }
 		byFd("image", fd, p, blk, ma, mi);
+		// A device opened in the lower layer before the copy-up a chmod makes.
+		int early = blk == 0 || blk == 1 ? open(p, O_RDONLY) : -1;
 		if (chmod(p, 0604) != 0) { printf("BAD chmod %s: %s\n", p, strerror(errno)); bad++; }
 		byName(p, blk, ma, mi);
 		byFd("image+chmod", fd, p, blk, ma, mi);
+		if (early >= 0) {
+			wantMode("early fd after chmod", early, p, 0604, -1, -1);
+			if (chown(p, 3, 4) != 0) { printf("BAD chown %s: %s\n", p, strerror(errno)); bad++; }
+			wantMode("early fd after chown", early, p, 0604, 3, 4);
+			if (fchmod(early, 0600) != 0) { printf("BAD fchmod early %s: %s\n", p, strerror(errno)); bad++; }
+			wantMode("early fd after fchmod", early, p, 0600, 3, 4);
+			byFd("image+early", early, p, blk, ma, mi);
+			fdIno("image+early", early, p);
+			close(early);
+		}
 		int rd = blk == 2 ? -1 : open(p, O_RDONLY);
 		if (rd >= 0) {
 			struct stat a, b;
@@ -193,6 +266,7 @@ int main(int argc, char **argv) {
 				bad++;
 			}
 			byFd("image+chmod+read", rd, p, blk, ma, mi);
+			fdIno("image+chmod+read", rd, p);
 			close(rd);
 		}
 		char q[300];

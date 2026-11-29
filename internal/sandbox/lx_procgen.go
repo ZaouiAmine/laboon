@@ -831,10 +831,10 @@ func fdinfo(p *dguest, fd int) []byte {
 				flags |= lxOAppend
 			}
 		}
-		_, ino = d.hostDevIno()
+		_, ino = d.guestDevIno()
 	} else if d.vf != nil {
 		flags = uint64(d.fx.oflags & (lxOAccmod | lxOAppend))
-		_, ino = d.hostDevIno()
+		_, ino = d.guestDevIno()
 	}
 	if d.nonblock.Load() {
 		flags |= lxONonblock

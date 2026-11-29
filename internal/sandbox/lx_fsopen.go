@@ -484,6 +484,42 @@ func (d *dfile) holdNode(n core.Node) {
 	}
 }
 
+// metaFile is the handle d's metadata is read and changed through: a lower
+// device's copy-up once it has one, else the vfs handle hf.
+func (d *dfile) metaFile() core.File {
+	if up := d.devUp.Load(); up != nil {
+		return *up
+	}
+	return d.hf
+}
+
+// copiedUp gives every open device of n, which a metadata change has just
+// copied up, a handle on the copy, so its fstat and later changes follow the
+// object there as Linux overlayfs does, not the lower placeholder it was opened
+// on.
+func (o *ovState) copiedUp(n core.Node) {
+	if k := n.Kind(); k != core.Chardev && k != core.Blockdev {
+		return
+	}
+	id := n.ID()
+	// Held across the opens, so a description released meanwhile (untracked
+	// before unref closes its devUp) never keeps one.
+	o.filesMu.Lock()
+	defer o.filesMu.Unlock()
+	for d := range o.files {
+		if d.sn == nil || d.vf != nil || d.devUp.Load() != nil || core.WritableInPlace(d.sn) || d.sn.ID() != id {
+			continue
+		}
+		h, err := n.Open(os.O_RDONLY)
+		if err != nil {
+			return
+		}
+		if _, host := hostFdOf(h); !host || !d.devUp.CompareAndSwap(nil, &h) {
+			h.Close()
+		}
+	}
+}
+
 // releaseNode closes what holdNode took, for a description never installed.
 func (d *dfile) releaseNode() {
 	if d.hf != nil {

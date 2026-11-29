@@ -31,6 +31,9 @@ func (d *dfile) unref() {
 	if up := d.pinUp.Load(); up != nil {
 		up.Close()
 	}
+	if up := d.devUp.Load(); up != nil {
+		(*up).Close()
+	}
 	if d.pathFD != nil {
 		d.pathFD.Close()
 	}

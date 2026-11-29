@@ -267,7 +267,7 @@ func (g *dguest) noteMmap(ret int64, length, prot, flags uint64, d *dfile) {
 	if d != nil {
 		v.path = d.gp
 		if d.held() {
-			_, v.ino = d.hostDevIno()
+			_, v.ino = d.guestDevIno()
 		}
 	}
 	pi := g.pi
@@ -697,7 +697,25 @@ func (g *dguest) reopen(d *dfile, flags int64) (*dfile, lxErrno) {
 	if e != 0 {
 		return nil, e
 	}
-	return &dfile{f: f, gp: d.gp, isDir: d.isDir, stub: -1}, 0
+	nd := &dfile{f: f, gp: d.gp, isDir: d.isDir, stub: -1}
+	if d.sn != nil {
+		// A special (a device served by a host one): the new description is of
+		// the same guest object, so it keeps its node and a handle of its own on
+		// it, and a /dev/full keeps failing writes.
+		nd.sn, nd.full = d.sn, d.full
+		if du, ok := d.metaFile().(interface{ Dup() (core.File, error) }); ok {
+			nf, err := du.Dup()
+			if err != nil {
+				f.Close()
+				return nil, osErrno(err)
+			}
+			nd.hf = nf
+		}
+		if strings.HasPrefix(nd.gp, "/") {
+			g.ov.trackFile(nd)
+		}
+	}
+	return nd, 0
 }
 
 // dupMode is dupFile when f's host access mode allows acc, EACCES otherwise.
