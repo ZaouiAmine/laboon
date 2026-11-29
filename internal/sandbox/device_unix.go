@@ -58,10 +58,10 @@ func (g *dguest) makeDeviceNode(gp string, rdev uint64) int64 {
 	return 0
 }
 
-// openDeviceBacking installs the open-file description for an attached Device
-// whose node carries rdev, or reports false if rdev is not one. Each open dups
-// the guest end so closing one fd does not close the backing.
-func (g *dguest) openDeviceBacking(gp string, rdev uint64, vinfo core.Info, flags int64) (int64, bool) {
+// openDeviceBacking installs d as the open-file description for an attached
+// Device whose node carries rdev, or reports false if rdev is not one. Each open
+// dups the guest end so closing one fd does not close the backing.
+func (g *dguest) openDeviceBacking(d *dfile, rdev uint64, flags int64) (int64, bool) {
 	g.devs.mu.Lock()
 	gf := g.devs.back[rdev]
 	g.devs.mu.Unlock()
@@ -70,7 +70,9 @@ func (g *dguest) openDeviceBacking(gp string, rdev uint64, vinfo core.Info, flag
 	}
 	nfd, err := unix.Dup(int(gf.Fd()))
 	if err != nil {
+		d.releaseNode()
 		return sErr(osErrno(err)), true
 	}
-	return g.installD(&dfile{f: os.NewFile(uintptr(nfd), gp), gp: gp, stub: -1, vinfo: vinfo}, flags), true
+	d.f = os.NewFile(uintptr(nfd), d.gp)
+	return g.installD(d, flags), true
 }

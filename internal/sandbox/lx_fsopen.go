@@ -449,19 +449,48 @@ func (g *dguest) openVirtualDev(gp string, flags int64) int64 {
 	if err != nil {
 		return sErr(osErrno(err))
 	}
-	vinfo := core.FileInfo(path.Base(gp), a, loc.Node.ID())
-	if fd, ok := g.openDeviceBacking(gp, a.Rdev, vinfo, flags); ok {
+	d := &dfile{gp: gp, stub: -1}
+	d.holdNode(loc.Node)
+	if fd, ok := g.openDeviceBacking(d, a.Rdev, flags); ok {
 		return fd
 	}
 	host, full, ok := hostDevByRdev(a.Rdev)
 	if !ok {
+		d.releaseNode()
 		return sErr(lxENXIO) // a device laboon does not back
 	}
 	f, err := hostDevOpen(host, goOpenFlags(flags)&^(os.O_CREATE|os.O_TRUNC|os.O_EXCL))
 	if err != nil {
+		d.releaseNode()
 		return sErr(osErrno(err))
 	}
-	return g.installD(&dfile{f: f, gp: gp, stub: -1, full: full, vinfo: vinfo}, flags)
+	d.f, d.full = f, full
+	return g.installD(d, flags)
+}
+
+// holdNode gives d, whose data plane is another object (a mknod'd device served
+// by a host device), the guest object's own vfs identity, so fstat and the
+// file's identity answer from it live: the node's host-backed handle, which
+// follows the object across rename and sees every metadata change, or for an
+// in-memory backend the node itself.
+func (d *dfile) holdNode(n core.Node) {
+	if h, err := n.Open(os.O_RDONLY); err == nil {
+		if _, host := hostFdOf(h); host {
+			d.hf = h
+			return
+		}
+		h.Close()
+	}
+	d.sn = n
+}
+
+// releaseNode closes what holdNode took, for a description never installed.
+func (d *dfile) releaseNode() {
+	if d.hf != nil {
+		d.hf.Close()
+		d.hf = nil
+	}
+	d.sn = nil
 }
 
 // hostDevByRdev maps a Linux character-device number to the host device laboon

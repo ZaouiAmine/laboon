@@ -690,12 +690,13 @@ type attrTarget struct {
 
 // fdInPlace reports whether a metadata change on the open file d applies to its
 // own object directly. An unnamed (O_TMPFILE/memfd) file is always its own
-// object. A backend regular file (d.hf set) is changed in place when it is the
+// object. A backend regular file (d.hf and d.vf set) is changed in place when it is the
 // writable top — opened for writing, which the overlay has already copied up, or
 // a rootless run where the host is the authority. Everything else routes through
 // the Namespace: a read-only lower-backed fd (so it copies up), an O_PATH fd, a
-// pathname, and a host device or other special (d.hf nil but named), whose mode
-// and owner live on the overlay placeholder, never on the shared host device.
+// pathname, and a device or other special (no d.vf; a writable open copies none
+// up), whose mode and owner live on the overlay placeholder, never on the shared
+// host device.
 func (g *dguest) fdInPlace(d *dfile) bool {
 	if d == nil || !d.held() {
 		return false
@@ -703,7 +704,7 @@ func (g *dguest) fdInPlace(d *dfile) bool {
 	if d.fx.unnamed {
 		return true
 	}
-	if d.hf == nil {
+	if d.hf == nil || d.vf == nil {
 		return false
 	}
 	return g.upperAbs == "" || d.writable()
