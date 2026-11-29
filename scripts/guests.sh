@@ -80,6 +80,11 @@ if has musl; then
 	# page4k dynamic too, with a library also linked for 4 KiB pages.
 	zcc -shared -fPIC -Wl,-z,max-page-size=4096 -Wl,-soname,libm5k.so -o "$out/libm5k.so" testdata/libm5.c &&
 		zcc -pthread -DM5 -fPIE -pie -Wl,-z,max-page-size=4096 -o "$out/page4kdyn" testdata/page4k.c -L"$out" -lm5k || failed="$failed page4kdyn"
+	# And static non-PIE linked far above 4 GiB, which only arm64's code model
+	# reaches.
+	if [ $arch = arm64 ]; then
+		zcc -pthread -DHI -static -no-pie -fno-pie -Wl,--image-base=0x7000000000 -Wl,-z,max-page-size=4096 -o "$out/page4khi" testdata/page4k.c || failed="$failed page4khi"
+	fi
 fi
 has go && for src in testdata/*.go testdata/*/main.go; do
 	name=$(basename "$src" .go)

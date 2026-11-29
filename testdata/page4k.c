@@ -19,6 +19,12 @@
 int m5_add(int, int);
 #endif
 
+#ifdef HI
+// Linked as a static non-PIE far above 4 GiB, crt1's reference to _DYNAMIC
+// (unused in a static program) needs a nearby definition.
+__attribute__((visibility("hidden"))) char _DYNAMIC[1];
+#endif
+
 static volatile int counter;
 static sigjmp_buf jb;
 static volatile void *faulted;
