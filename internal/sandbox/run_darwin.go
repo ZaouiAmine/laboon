@@ -528,10 +528,12 @@ func Run(ctx context.Context, path string, cfg Config) (int, error) {
 			return code, nil // exit_group from a thread other than the main one
 		}
 		if ee, ok := waitErr.(*exec.ExitError); ok {
-			if ws, ok := ee.Sys().(syscall.WaitStatus); ok && ws.Signaled() && (ws.Signal() == syscall.SIGKILL || ws.Signal() == syscall.SIGSYS) {
+			if ws, ok := ee.Sys().(syscall.WaitStatus); ok && ws.Signaled() && (ws.Signal() == syscall.SIGKILL || ws.Signal() == syscall.SIGSYS) && ctx.Err() == nil {
 				// A syscall that reached Darwin unrewritten: the Seatbelt
 				// profile kills a call it does not list, and Darwin raises
-				// SIGSYS for a number it has no call for.
+				// SIGSYS for a number it has no call for. A cancelled run's
+				// SIGKILL is the supervisor's own; one sent from outside the
+				// supervisor cannot be told from the profile's.
 				return 0, ErrKilled
 			}
 		}
