@@ -378,7 +378,7 @@ func (l *Layer) attrLocked(p string, fi os.FileInfo) core.Attr {
 			a.Opaque = true
 		}
 	case fi.Mode()&os.ModeSymlink != 0:
-		a.Kind = core.Symlink
+		a.Kind, a.Mode = core.Symlink, 0o777
 		if t, err := os.Readlink(l.host(p)); err == nil {
 			a.Target = guestLink(t)
 		}
