@@ -275,6 +275,9 @@ func Run(ctx context.Context, path string, cfg Config) (int, error) {
 	}
 
 	done := make(chan struct{})
+	if cfg.RejectRWX {
+		newChannel(mem, 0, 0, done, nil).page.alive = layoutRejectRWX // how the first stub loads (execLayout)
+	}
 
 	// The shared run state (filesystem + process table) outlives any one guest
 	// process, so serve does not own it. Every forked child references it.

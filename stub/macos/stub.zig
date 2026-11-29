@@ -32,6 +32,7 @@ const builtin = @import("builtin");
 const sig = @import("sig.zig");
 const argarea = @import("args.zig");
 const tstate = @import("tstate.zig");
+const wx = @import("wx.zig");
 const life = @import("life.zig");
 
 // Rosetta's translation of the x86-64 stub mistranslates the code at the very
@@ -2116,9 +2117,11 @@ fn loadElf(src: ElfSrc, sites: []const u32, hint: u64, fixed: bool, isl: *Island
     // segment drop exec from the shared page (then a never-yet-run instruction
     // there, like _fini at exit, faulted -- only once the process had threads,
     // as Rosetta tolerates running a non-exec page single-threaded). A page
-    // where code meets writable data -- arm64 segments linked for 4 KiB pages
-    // on a 16 KiB host -- needs read+write+execute, which Darwin gives only a
-    // MAP_JIT page (jit.zig). The island area after the image is R+X.
+    // where code meets writable data -- an RWX segment, or arm64 segments
+    // linked for 4 KiB pages on a 16 KiB host -- needs read+write+execute,
+    // which only a guest allowed RWX gets. On arm64 it alternates between
+    // writable and executable as the guest uses it (wx.zig), as RWX memory the
+    // guest maps does. The island area after the image is R+X.
     const npages: usize = @intCast(imageLen / PAGE);
     const protmap = std.heap.page_allocator.alloc(u8, npages) catch _exit(6);
     defer std.heap.page_allocator.free(protmap);
@@ -2148,7 +2151,10 @@ fn loadElf(src: ElfSrc, sites: []const u32, hint: u64, fixed: bool, isl: *Island
         const a = rb + pg * PAGE;
         const len = (run - pg) * PAGE;
         if (protmap[pg] == 7) {
-            if (jit.protect(a, len, 7) != 0) _exit(6);
+            if (!mem.imageRwx()) _exit(6);
+            if (tstate.arm64) {
+                if (wx.protect(a, len, 7, true, false) != 0) _exit(6);
+            } else if (mprotect(@ptrFromInt(a), len, 7) != 0) _exit(6);
         } else if (mprotect(@ptrFromInt(a), len, @intCast(protmap[pg])) != 0) _exit(6);
         pg = run;
     }

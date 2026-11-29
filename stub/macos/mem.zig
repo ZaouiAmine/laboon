@@ -50,6 +50,7 @@ const UNMAPPED_DIV: u64 = if (X86) 3 else 4;
 // HUGE is the PMD size transparent huge pages align to.
 const HUGE: u64 = PAGE * (PAGE / 8);
 const LAYOUT_COMPAT: u32 = 2; // sandbox/exec_darwin.go layoutCompat
+const LAYOUT_REJECT_RWX: u32 = 4;
 const LAYOUT_RLIM_INF: u32 = 0xffffff;
 
 // guest_top is where the guest's address space ends: HOST_TOP, but under Rosetta
@@ -74,8 +75,10 @@ fn randBelow(n: u64) u64 {
 }
 
 // drawLayout draws the layout for an exec from the supervisor's flags
-// (chan.LAYOUT_NORAND, LAYOUT_COMPAT, and the stack's rlimit in MiB from bit 8).
+// (chan.LAYOUT_NORAND, LAYOUT_COMPAT, LAYOUT_REJECT_RWX, and the stack's rlimit
+// in MiB from bit 8).
 pub fn drawLayout(flags: u32) void {
+    if (flags & LAYOUT_REJECT_RWX != 0) rwx_state.store(2, .monotonic);
     const norand = flags & 1 != 0;
     const mib = flags >> 8;
     const rlim: u64 = if (mib == LAYOUT_RLIM_INF) std.math.maxInt(u64) else @as(u64, mib) << 20;
@@ -1176,8 +1179,15 @@ pub fn noteImage(lo: u64, hi: u64) void {
 }
 
 // rwx_state caches the supervisor's answer to LC_RWX: 0 not asked yet, 1
-// allowed, 2 refused.
+// allowed, 2 refused. A run that refuses says so in the layout too (drawLayout).
 var rwx_state = std.atomic.Value(u8).init(0);
+
+// imageRwx reports whether the program being loaded may have pages both
+// writable and executable. The loader cannot ask the supervisor: it serves no
+// guest syscall.
+pub fn imageRwx() bool {
+    return rwx_state.load(.monotonic) != 2;
+}
 
 fn rwxAllowed() bool {
     switch (rwx_state.load(.monotonic)) {
