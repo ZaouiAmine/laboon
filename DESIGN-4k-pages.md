@@ -32,9 +32,11 @@ arm64 one, which runs only the x86-64 stub under Rosetta.
 Checked on the M4 on 2026-11-28, on this branch, with both supervisors, using
 the Alpine 3.20 x86_64 minirootfs (dynamic musl):
 `busybox sh -c 'getconf PAGESIZE'` printed `4096`, and `apk --version` and
-`apk info -vv` worked (libcrypto, libssl, libz loaded by ld-musl). `TestAlpine` and `TestShell` cover this in the darwin/amd64 suite, which was not
-rerun for this change. `TestGuestABI/abicheck+x64` covers it in the
-darwin/arm64 suite, which was rerun.
+`apk info -vv` worked (libcrypto, libssl, libz loaded by ld-musl).
+`TestX64Dynamic` runs that root's dynamic busybox (`getconf PAGESIZE` must
+print 4096) and `apk --version` in both darwin suites, so the native arm64
+supervisor's x86-64 dynamic path has a regression test; `TestAlpine` covers the
+rest of Alpine in the darwin/amd64 suite.
 
 An earlier note, `darwin-x64-dynamic-pagesize`, said dynamic x86-64 guests were
 blocked by the page-size mismatch. That came from the stub's own 16 KiB checks.
@@ -67,26 +69,62 @@ what runs non-PIE low-linked guests, including Go's toolchain. So:
   check (`exec_darwin.go`), so an exec into such a program respawns into the
   HVF stub. An exec out of one respawns into the native stub.
 - The HVF stub loads a PIE main program at `PIE_BASE` (16 MiB, lld's arm64
-  non-PIE image base), not at 0. The interpreter loads at its randomized
+  non-PIE image base) plus a random slide of up to 256 MiB in 64 KiB steps
+  (`lay.pie_slide`, none under ADDR_NO_RANDOMIZE), not at 0. The slide shrinks
+  to what leaves the image and a full break gap below the stack, so a large
+  image loads whatever is drawn. The interpreter loads at its randomized
   `lay.interp`, as before.
+- The main program must end below the stack (`lay.stack_top - STACK_LEN`), which
+  the page tables (`L3_BASE`) and the vectors follow.
+  `loadGuestAt` refuses one that does not, and a segment that runs past its
+  file, and the stub exits 1. Before, it copied such an image over the page
+  tables.
 
 Within the guest everything is 4 KiB: AT_PAGESZ is 4096, and ld.so maps
 4 KiB-aligned libraries itself, through the VM's mmap.
 
-### arm64 non-PIE above 4 GiB, and RWX segments: MAP_JIT straddle pages
+### arm64 non-PIE above 4 GiB, and RWX segments: emulated straddle pages
 
 `loadElf` still loads a 4 KiB-linked image the native way when it is a
 high-linked `ET_EXEC`, which does not go to HVF. It gives each 16 KiB page the
 union of the protections of the segments over it. Where code and writable data
 share a page, that union is RWX, which Darwin `mprotect` refuses, and the stub
-used to `_exit(6)`. Such a page now goes through `jit.protect` and becomes a
-MAP_JIT page, as a guest's own RWX mapping does. Each thread then switches
-between seeing it writable and seeing it executable when it faults (`jit.flip`).
-A segment that is itself RWX now loads too.
+used to `_exit(6)`. A segment that is itself RWX gives the same union.
 
-The cost is in the straddle page only: the guest can write to the code
-there, and alternating between running code and storing data in that page
-costs a fault on each switch.
+Such a page is now handed to `wx.protect` with the guest protection RWX,
+emulated, as `mprotect` hands over RWX memory the guest asks for. The host maps
+it read+write without execute. Its first instruction fetch makes it executable
+(and read-only); a store into it from another page makes it writable again. Each
+page alternates on its own, so code on one RWX page storing into data on
+another runs at full speed once both have settled. Only a page whose own code
+stores into it becomes a MAP_JIT page (`wx.selfWrite`), and from then on a
+store from it into itself runs out of line (`ool.zig`).
+
+An earlier version mapped every such page MAP_JIT at load time. A MAP_JIT
+region is writable or executable per thread, for all its pages at once, so every
+store from image code into image data went out of line. A store exclusive whose
+window has a branch in it, such as musl's `__tl_lock` (`ldaxr`, `cbz` forward,
+`stlxr`), cannot run out of line, and the guest got SIGSEGV at its first
+`pthread_create`.
+
+The loader cannot ask the supervisor whether the run allows RWX memory (it
+serves no guest syscall, so `hostCall` has no frame). The supervisor puts the
+answer in the channel's layout word (`layoutRejectRWX`, set for the first
+program in `run_darwin.go` and for every exec in `execLayout`). With
+`WithRejectRWX`, an image with an RWX page exits 6 as before, and `mem.zig`'s
+`rwxAllowed` takes the same answer without a call. On x86-64 (Rosetta), where
+Darwin grants RWX, such a page is still mapped RWX directly.
+
+Limits:
+
+- A straddle page whose own code stores into it is a MAP_JIT page, so a store
+  exclusive in it with a branch in its window still faults (the limit above,
+  now only for self-writing pages). The same holds for any guest JIT.
+- A fork child of a high-linked arm64 `ET_EXEC` dies with SIGSEGV whatever its
+  page size: a 64 KiB-linked control fails the same way on main (found in
+  review, with hand-linked binaries). That is a separate bug of the high
+  `ET_EXEC` path, not of the straddle pages, and it is still open (see "Still
+  open"). No test covers the high `ET_EXEC` straddle path for that reason.
 
 ## Verification (M4, 2026-11-28)
 
@@ -95,13 +133,33 @@ costs a fault on each switch.
   non-PIE `m5dyn` with a 4 KiB-linked `libm5.so` in the Alpine aarch64 root.
   All exit 0 and report `pagesize=4096`. Main's build kills static-PIE ones with
   `stub died: exit status 6`, and fails dynamic PIE ones in ld-musl.
-- `TestPage4K` (`testdata/page4k.c`) checks the page size, mprotect of one
-  4 KiB page inside a 16 KiB mapping (a store into it faults at that exact
-  address, and its neighbours stay writable), threads and fork. On arm64 it runs
-  in the VM. Its x86-64 build passes under the Rosetta supervisor and under the
-  native arm64 supervisor.
-- Full darwin/arm64 `sandbox.test`, run after each commit: 245/245 top-level
-  tests pass, with nothing skipped.
+- `TestPage4K` (`testdata/page4k.c`, static PIE) checks the page size,
+  mprotect of one 4 KiB page inside a 16 KiB mapping (a store into it faults at
+  that exact address, and its neighbours stay writable), threads and fork. On
+  arm64 it runs in the VM; in the darwin/amd64 suite its x86-64 build runs
+  natively at 4 KiB. There is no `page4k+x64`: under the native arm64
+  supervisor x86-64 is covered by `TestX64Dynamic` and `abicheck+x64`.
+- `TestPage4KDynamic` runs `page4kdyn`, page4k as a dynamic PIE linked for
+  4 KiB pages against `libm5k.so` (libm5 linked for 4 KiB too), in Alpine: an
+  Alpine shell execs into it (a respawn into the VM on arm64), ld-musl maps both
+  at 4 KiB, it calls into the library, forks, runs threads, then execs
+  `/bin/echo` (busybox, back in the native stub).
+- `TestImageRWX` patches every PT_LOAD of `signals` and `signals+musl` to RWX
+  and runs them natively (threads, forks, signals: `done fails=0`); with
+  `RejectRWX` they must not load.
+- Probes: a guest `mprotect` of one page of a loader RWX region to read-only
+  faults a store at it, and back to read+write and RWX works (this used to be
+  an open item before). A 4 KiB-linked static PIE with a 1.1 GB bss is refused
+  (exit 1); with 900 MB it loads every time, slide and all; a small one's
+  `main` moves between runs.
+- `scripts/guests.sh` stages `page4kdyn` and `libm5k.so` with the musl part.
+  The new tests fail as "not staged" until a gate's guest directory is
+  restaged.
+- Full darwin/arm64 `sandbox.test` on the final commit: 249/249 top-level tests
+  pass, nothing skipped. Full darwin/amd64 (Rosetta) `sandbox.test`: everything
+  passes but `TestOwnSyscall`, which fails the same way on main ("stub died:
+  signal: bad system call": an x86-64 syscall the guest writes into its own
+  RWX page reaches the backstop).
 
 ## Still open
 
@@ -112,26 +170,23 @@ costs a fault on each switch.
    DT_NEEDED closure through the vfs, using the guest's ld.so search path, and
    send the process to HVF if any library needs 4 KiB. dlopen at run time cannot
    switch backend, so that case needs the in-stub emulation below.
-2. **No ASLR for a PIE main program under HVF**: `PIE_BASE` is fixed. Draw it
-   the way `drawLayout` draws `interp` (64 KiB steps, honouring
-   `LAYOUT_NORAND`).
-3. **HVF is slower per syscall** than the native stub (a VM exit per call). That
+2. **HVF is slower per syscall** than the native stub (a VM exit per call). That
    only matters for 4 KiB-linked arm64 programs, which are rare: GNU ld, lld, Go
    and Zig all default to 64 KiB on aarch64.
-4. **Linux hosts with 16 or 64 KiB kernels** (Asahi, RHEL arm64 64K) have the
+3. **Linux hosts with 16 or 64 KiB kernels** (Asahi, RHEL arm64 64K) have the
    same problem for 4 KiB-linked arm64 guests. There is no HVF there. The
    options are the in-stub emulation below or a KVM backend.
-5. **Guest mprotect on a native MAP_JIT straddle page** (high `ET_EXEC` only):
-   `jit.protect` converts a page back only when `mem.isJit` knows it is JIT, and
-   the loader's straddle pages are not in mem's region records. A later guest
-   mprotect that covers one returns EACCES. Record them with `prot = 7` if this
-   case shows up.
+4. **Fork of a high-linked arm64 `ET_EXEC`** kills the child with SIGSEGV, at
+   any page size and on main too. Next step: run a 64 KiB-linked static
+   `ET_EXEC` at 0x7000000000 that forks, under `-trace`, and compare the
+   child's fault address with the parent's layout; the fork path
+   (`sfork`, `wx.forkSave`) is the place to look.
 
 ## In-stub emulation (designed, not built)
 
 This is the general mechanism for a process that must stay in the native stub
 while its guest page is 4 KiB on a 16 KiB host. It would be needed for open
-items 1 (dlopen) and 4. Every guest-facing size uses `GUEST_PAGE` (4 KiB), and
+items 1 (dlopen) and 3. Every guest-facing size uses `GUEST_PAGE` (4 KiB), and
 every Darwin call uses `PAGE` (16 KiB).
 
 - **Intended-protection tracker.** A sorted list of `{lo, hi, prot, backing}`
@@ -143,7 +198,10 @@ every Darwin call uses `PAGE` (16 KiB).
 - **Host protection of a 16 KiB page** is the union of the intents of its four
   4 KiB pages, with a fixed rule. Each part is `R`, `RW`, `RX` or none. The
   union is RWX only when one part is writable and another executable, and then
-  the page is MAP_JIT (`jit.zig`) and never ordinary RWX. Pages wholly inside
+  the page is emulated RWX (`wx.protect`, as the loader's straddle pages are):
+  never ordinary RWX, and MAP_JIT only once its own code stores into it, since
+  a MAP_JIT page sends every store from code on any JIT page out of line. Pages
+  wholly inside
   one region keep their exact protection. Inside a straddle page, a part the
   guest made stricter than the union is not enforced by hardware. To enforce it
   (for guard pages, say), keep the host page at the strictest part and emulate
