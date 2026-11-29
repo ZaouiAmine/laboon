@@ -390,8 +390,9 @@ static void t_fp(void) {
 	setitimer(ITIMER_REAL, &it, NULL);
 	double a = 0;
 	long n = 0;
-	/* Spin with no syscalls until the timer has interrupted it enough: a
-	 * signal that only a syscall would deliver hangs here. */
+	/* Spin with no syscalls until the timer has interrupted it enough. This
+	 * loop is the delivery check: a signal that only a syscall would deliver
+	 * hangs it, and the test harness's timeout reports that. */
 	do {
 		for (int i = 0; i < 1000000; i++) {
 			a += 0.5;
@@ -400,7 +401,6 @@ static void t_fp(void) {
 	} while (hits < 20);
 	struct itimerval off = {0};
 	setitimer(ITIMER_REAL, &off, NULL);
-	check("fp-handled", hits > 0);
 	check("fp-preserved", a == 0.5 * n);
 }
 
