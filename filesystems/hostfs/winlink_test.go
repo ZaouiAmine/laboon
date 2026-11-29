@@ -136,3 +136,119 @@ func TestApplyToSymlinkRootfs(t *testing.T) {
 		}
 	}
 }
+
+// TestRootfsSidecarCopy proves a copied root's sidecar types every file it
+// names, in nested directories and under names the host escapes, both from a
+// root's own sidecar and from the <root>.lcmeta an unpacked image carries.
+func TestRootfsSidecarCopy(t *testing.T) {
+	base := t.TempDir()
+	src := filepath.Join(base, "root")
+	l, err := NewLayer(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	// A layer path names the host file, so a name the host escapes is given
+	// escaped.
+	esc := "/etc/" + filepath.Base(HostPath(string(filepath.Separator), "a:b."))
+	must(l.Mkdir("/usr/lib/deep", 0o750))
+	must(l.SetMode("/usr/lib/deep", 0o750))
+	must(l.Put("/usr/lib/deep/su", 0o4755, []byte("x")))
+	must(l.SetOwner("/usr/lib/deep/su", 0, 42))
+	must(l.Put(esc, 0o600, nil))
+	must(l.SetOwner(esc, 7, 8))
+	must(l.Put("/bin/busybox", 0o755, []byte("x")))
+	must(l.Symlink("/bin/sh", "busybox", 0o777))
+	must(l.Symlink("/usr/lib/deep/abs", "/etc/a:b.", 0o777))
+	must(l.Special("/dev/null", core.Chardev, 1<<8|3, 0o666))
+	must(l.SaveMeta())
+	must(os.MkdirAll(filepath.Join(src, "img"), 0o755))
+	must(os.WriteFile(filepath.Join(src, "img", "f"), nil, 0o644))
+	must(os.WriteFile(src+MetaSuffix, []byte("40711,3,4 img\n100640,5,6 img/f\n"), 0o644))
+	cp := filepath.Join(base, "copy")
+	must(CopyTree(src, cp))
+
+	ns := namespace.NewNamespace(RootfsDir(cp))
+	for _, w := range []struct {
+		p        string
+		kind     core.Kind
+		mode     uint32
+		uid, gid uint32
+		target   string
+		rdev     uint64
+	}{
+		{p: "/usr/lib/deep", kind: core.Dir, mode: 0o750},
+		{p: "/usr/lib/deep/su", kind: core.Reg, mode: 0o4755, gid: 42},
+		{p: "/etc/a:b.", kind: core.Reg, mode: 0o600, uid: 7, gid: 8},
+		{p: "/bin/sh", kind: core.Symlink, mode: 0o777, target: "busybox"},
+		{p: "/usr/lib/deep/abs", kind: core.Symlink, mode: 0o777, target: "/etc/a:b."},
+		{p: "/dev/null", kind: core.Chardev, mode: 0o666, rdev: 1<<8 | 3},
+		{p: "/img", kind: core.Dir, mode: 0o711, uid: 3, gid: 4},
+		{p: "/img/f", kind: core.Reg, mode: 0o640, uid: 5, gid: 6},
+	} {
+		loc, err := ns.Resolve(w.p, false)
+		if err != nil {
+			t.Errorf("%s: %v", w.p, err)
+			continue
+		}
+		a, err := loc.Node.Stat()
+		if err != nil {
+			t.Errorf("%s: %v", w.p, err)
+			continue
+		}
+		if a.Kind != w.kind || a.Mode != w.mode || a.Uid != w.uid || a.Gid != w.gid || a.Target != w.target || a.Rdev != w.rdev {
+			t.Errorf("%s = kind %v mode %o owner %d:%d target %q rdev %#x; want kind %v mode %o owner %d:%d target %q rdev %#x",
+				w.p, a.Kind, a.Mode, a.Uid, a.Gid, a.Target, a.Rdev, w.kind, w.mode, w.uid, w.gid, w.target, w.rdev)
+		}
+	}
+}
+
+// TestSidecarIDs proves the identities LoadSidecar resolves a tree's names to
+// are the ones the backend's nodes report.
+func TestSidecarIDs(t *testing.T) {
+	root := t.TempDir()
+	for _, d := range []string{"a/b", "c"} {
+		if err := os.MkdirAll(filepath.Join(root, d), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, f := range []string{"a/x", "a/b/y", "c/z", "top"} {
+		if err := os.WriteFile(filepath.Join(root, f), nil, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	f := Dir(root).(*HostDirFS)
+	id := f.sidecarIDs()
+	for _, p := range []string{"", "a", "a/b", "a/x", "a/b/y", "c", "c/z", "top"} {
+		n, err := f.node(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, ok := id(p)
+		if !ok || got != n.ID() {
+			t.Errorf("%q: id %v, %v; node %v", p, got, ok, n.ID())
+		}
+	}
+	if _, ok := id("a/missing"); ok {
+		t.Error("a/missing: found")
+	}
+	l, ok := f.h.(idLister)
+	if !ok {
+		return
+	}
+	listed := l.hIDs()
+	for _, p := range []string{"a", "a/b", "a/x", "a/b/y", "c", "c/z", "top"} {
+		n, err := f.node(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, ok := listed(f.hp(p)); !ok || got != n.ID() {
+			t.Errorf("%q: listed %v, %v; node %v", p, got, ok, n.ID())
+		}
+	}
+}

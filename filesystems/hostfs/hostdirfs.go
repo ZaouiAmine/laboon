@@ -697,23 +697,57 @@ func (f *HostDirFS) LoadSidecar() {
 	if err != nil {
 		return
 	}
+	id := f.sidecarIDs()
 	core.DecodeMeta(b, func(p string, o core.Override) {
+		n, ok := id(p)
+		if !ok {
+			return
+		}
 		if o.Special && o.Kind == core.Symlink {
 			// A placeholder holding a symlink's target, where the host keeps no
 			// symlinks: the host backend types it, and serves it as one.
-			t, ok := f.h.(interface{ hTypeSymlink(string) error })
-			if ok && t.hTypeSymlink(f.hp(p)) == nil {
+			if t, ok := f.h.(interface{ hTypeSymlink(core.NodeID) }); ok {
+				t.hTypeSymlink(n)
 				o.Special, o.Kind = false, 0
 			}
 		}
-		n, err := f.node(p)
-		if err != nil {
-			return
-		}
 		if o.HasMode || o.HasOwner || o.Special {
-			f.meta.Update(n.ID(), func(d *core.Override) { *d = o })
+			f.meta.Update(n, func(d *core.Override) { *d = o })
 		}
 	})
+}
+
+// idLister is a HostFS that finds the identities of many names in a tree more
+// cheaply than a lookup each: the function it returns answers from one host
+// directory listing per directory, for a pass over a tree that does not change
+// under it. A name it does not answer for is looked up.
+type idLister interface {
+	hIDs() func(hp string) (core.NodeID, bool)
+}
+
+// sidecarIDs is how LoadSidecar finds the identity of each path its sidecar
+// names, as f's nodes report it.
+func (f *HostDirFS) sidecarIDs() func(p string) (core.NodeID, bool) {
+	lookup := func(p string) (core.NodeID, bool) {
+		n, err := f.node(p)
+		if err != nil {
+			return core.NodeID{}, false
+		}
+		return n.ID(), true
+	}
+	l, ok := f.h.(idLister)
+	if !ok {
+		return lookup
+	}
+	listed := l.hIDs()
+	return func(p string) (core.NodeID, bool) {
+		if q := path.Clean("/" + p)[1:]; q != "" {
+			if id, ok := listed(f.hp(q)); ok {
+				return id, true
+			}
+		}
+		return lookup(p)
+	}
 }
 
 // Persist records in the layer's sidecar what store holds for each file of its

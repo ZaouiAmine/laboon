@@ -194,7 +194,7 @@ type metaEnt struct {
 // opening each file.
 func scanLowerMeta(root string, f *os.File) []metaEnt {
 	var out []metaEnt
-	dirs := map[string]map[string]uint64{}
+	dirs := map[string]map[string]dirEnt{}
 	sc := bufio.NewScanner(f)
 	for sc.Scan() {
 		e, ok := ParseEntry(sc.Text())
@@ -202,13 +202,13 @@ func scanLowerMeta(root string, f *os.File) []metaEnt {
 			continue
 		}
 		dir, name := path.Split("/" + e.Path)
-		ids, ok := dirs[dir]
+		ents, ok := dirs[dir]
 		if !ok {
-			ids = dirIDs(HostPath(root, dir))
-			dirs[dir] = ids
+			_, ents = dirList(HostPath(root, dir))
+			dirs[dir] = ents
 		}
-		if id, ok := ids[EscapeName(name)]; ok {
-			out = append(out, metaEnt{id, e.Mode, e.Uid, e.Gid})
+		if de, ok := ents[EscapeName(name)]; ok {
+			out = append(out, metaEnt{de.id, e.Mode, e.Uid, e.Gid})
 		}
 	}
 	return out
@@ -268,20 +268,36 @@ func writeMetaCache(name string, ents []metaEnt) {
 	}
 }
 
-// dirIDs maps the names in host directory dir to their file ids.
-func dirIDs(dir string) map[string]uint64 {
-	ids := map[string]uint64{}
-	h, err := openAttr(dir, windows.FILE_LIST_DIRECTORY|windows.SYNCHRONIZE)
+// dirEnt is a name in a host directory listing: its file id and attributes.
+type dirEnt struct {
+	id    uint64
+	attrs uint32
+}
+
+// dirList maps the names in host directory dir to their file ids and
+// attributes, with dir's volume serial, which they share unless they are
+// reparse points.
+func dirList(dir string) (uint32, map[string]dirEnt) {
+	ents := map[string]dirEnt{}
+	h, err := openAttr(dir, windows.FILE_LIST_DIRECTORY|windows.FILE_READ_ATTRIBUTES|windows.SYNCHRONIZE)
 	if err != nil {
-		return ids
+		return 0, ents
 	}
 	defer windows.CloseHandle(h)
-	buf := make([]byte, 64<<10)
+	var fi windows.ByHandleFileInformation
+	if windows.GetFileInformationByHandle(h, &fi) != nil {
+		return 0, ents
+	}
+	// The entries are 8-byte aligned records, and a misaligned buffer fails
+	// the call (STATUS_DATATYPE_MISALIGNMENT): a []byte the compiler keeps on
+	// the stack has no alignment, so the buffer is words.
+	words := make([]uint64, 8<<10)
+	buf := unsafe.Slice((*byte)(unsafe.Pointer(&words[0])), 8*len(words))
 	class := uint32(windows.FileIdBothDirectoryRestartInfo)
 	for windows.GetFileInformationByHandleEx(h, class, &buf[0], uint32(len(buf))) == nil {
 		class = windows.FileIdBothDirectoryInfo
-		// FILE_ID_BOTH_DIR_INFO: NextEntryOffset at 0, FileNameLength at 60,
-		// FileId at 96, FileName at 104.
+		// FILE_ID_BOTH_DIR_INFO: NextEntryOffset at 0, FileAttributes at 56,
+		// FileNameLength at 60, FileId at 96, FileName at 104.
 		for off := 0; off+104 <= len(buf); {
 			e := buf[off:]
 			n := int(binary.LittleEndian.Uint32(e[60:]))
@@ -292,7 +308,7 @@ func dirIDs(dir string) map[string]uint64 {
 			for i := range name {
 				name[i] = binary.LittleEndian.Uint16(e[104+2*i:])
 			}
-			ids[windows.UTF16ToString(name)] = binary.LittleEndian.Uint64(e[96:])
+			ents[windows.UTF16ToString(name)] = dirEnt{binary.LittleEndian.Uint64(e[96:]), binary.LittleEndian.Uint32(e[56:])}
 			next := int(binary.LittleEndian.Uint32(e))
 			if next == 0 {
 				break
@@ -300,7 +316,7 @@ func dirIDs(dir string) map[string]uint64 {
 			off += next
 		}
 	}
-	return ids
+	return fi.VolumeSerialNumber, ents
 }
 
 func keyOf(p string) (fileKey, *windows.ByHandleFileInformation, error) {
@@ -700,15 +716,34 @@ func (fs *WinFS) mkTyped(p string, mode uint32, data []byte) error {
 	return nil
 }
 
-// hTypeSymlink types the existing file p, which holds a symlink's target, as
+// hTypeSymlink types the existing file id, which holds a symlink's target, as
 // that symlink.
-func (fs *WinFS) hTypeSymlink(p string) error {
-	k, _, err := keyOf(p)
-	if err != nil {
-		return err
+func (fs *WinFS) hTypeSymlink(id core.NodeID) {
+	metaSet(fileKey{uint32(id.Dev), id.Ino}, lxSIFLNK|0o777)
+}
+
+// hIDs answers a name's identity from its directory's listing, read once per
+// directory. A reparse point is left to a lookup, which tells a socket from a
+// link it refuses.
+func (fs *WinFS) hIDs() func(hp string) (core.NodeID, bool) {
+	type listing struct {
+		vol  uint32
+		ents map[string]dirEnt
 	}
-	metaSet(k, lxSIFLNK|0o777)
-	return nil
+	dirs := map[string]listing{}
+	return func(hp string) (core.NodeID, bool) {
+		dir := filepath.Dir(hp)
+		l, ok := dirs[dir]
+		if !ok {
+			l.vol, l.ents = dirList(dir)
+			dirs[dir] = l
+		}
+		e, ok := l.ents[filepath.Base(hp)]
+		if !ok || e.attrs&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+			return core.NodeID{}, false
+		}
+		return core.NodeID{Dev: uint64(l.vol), Ino: e.id}, true
+	}
 }
 
 func (fs *WinFS) hSymlink(target, p string) error {
