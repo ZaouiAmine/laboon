@@ -4,6 +4,7 @@ package sandbox
 
 import (
 	"math"
+	"sync"
 	"time"
 )
 
@@ -34,6 +35,8 @@ type ptimer struct {
 	interval time.Duration
 	overrun  int // expiries missed by the signal last sent
 	consumed int // the overrun of the signal before it, already taken
+	sending  int // expiries past their gen check, still sending
+	idle     *sync.Cond
 }
 
 func init() {
@@ -56,10 +59,32 @@ func (pt *ptimer) disarm() {
 	pt.next = time.Time{}
 }
 
+// drain waits until no expiry from before the last disarm is still sending
+// its signal, as Linux cancels a timer only once its running expiry is done:
+// once setitimer or timer_settime returns, the old setting sends nothing.
+// The caller holds sr.mu.
+func (pt *ptimer) drain() {
+	for pt.sending > 0 {
+		if pt.idle == nil {
+			pt.idle = sync.NewCond(&pt.sr.mu)
+		}
+		pt.idle.Wait()
+	}
+}
+
+// sent ends an expiry's send; the caller holds sr.mu.
+func (pt *ptimer) sent() {
+	pt.sending--
+	if pt.sending == 0 && pt.idle != nil {
+		pt.idle.Broadcast()
+	}
+}
+
 // arm starts pt to fire after d and then every interval (0: once); d <= 0
 // with no interval disarms it. The caller holds sr.mu.
 func (pt *ptimer) arm(d, interval time.Duration, disarm bool) {
 	pt.disarm()
+	pt.drain()
 	pt.interval = interval
 	pt.overrun, pt.consumed = 0, 0
 	if disarm {
@@ -86,6 +111,7 @@ func (pt *ptimer) fire(gen int) {
 	}
 	sr.bg.Add(1)
 	defer sr.bg.Done()
+	pt.sending++
 	missed := 0
 	if pt.interval > 0 {
 		pt.next = pt.next.Add(pt.interval)
@@ -109,6 +135,11 @@ func (pt *ptimer) fire(gen int) {
 		si.a = uint64(uint32(pt.id)) | uint64(uint32(missed))<<32
 	}
 	sr.mu.Unlock()
+	defer func() {
+		sr.mu.Lock()
+		pt.sent()
+		sr.mu.Unlock()
+	}()
 	if sig == 0 || (pt.tid != 0 && th == nil) {
 		return
 	}
@@ -339,6 +370,7 @@ func (g *dguest) timerDelete(id int) bool {
 		return false
 	}
 	p.timers[id].disarm()
+	p.timers[id].drain()
 	delete(p.timers, id)
 	return true
 }
